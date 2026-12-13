@@ -16,6 +16,7 @@ struct HostState {
     scale_mode: ScaleMode,
     pending_high_surrogate: Option<u16>,
     custom_cursor: Option<isize>,
+    pending_destroy_cursors: Vec<isize>,
     cursor_hidden: bool,
 }
 
@@ -54,13 +55,13 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HCURSOR, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IsWindow, LoadCursorW, PostMessageW,
-        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CHAR,
+        HCURSOR, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IsChild, IsWindow, LoadCursorW,
+        PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CHAR,
         WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
         WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SIZE,
@@ -121,15 +122,28 @@ mod win_impl {
         }
     }
 
+    fn drain_pending_destroy_cursors(state: &Mutex<HostState>) {
+        let to_destroy: Vec<isize> = match state.lock() {
+            Ok(mut guard) if !guard.pending_destroy_cursors.is_empty() => {
+                std::mem::take(&mut guard.pending_destroy_cursors)
+            }
+            _ => return,
+        };
+        for raw in to_destroy {
+            unsafe {
+                let _ = DestroyIcon(HICON(raw as *mut c_void));
+            }
+        }
+    }
+
     fn apply_cursor_for_state(state: &Mutex<HostState>) {
-        let (cursor_hidden, custom_cursor) = match state.lock() {
-            Ok(g) => (g.cursor_hidden, g.custom_cursor),
-            Err(_) => return,
+        let Ok(guard) = state.lock() else {
+            return;
         };
         unsafe {
-            if cursor_hidden {
+            if guard.cursor_hidden {
                 SetCursor(None);
-            } else if let Some(raw) = custom_cursor {
+            } else if let Some(raw) = guard.custom_cursor {
                 SetCursor(Some(HCURSOR(raw as *mut c_void)));
             } else if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
                 SetCursor(Some(arrow));
@@ -255,6 +269,9 @@ mod win_impl {
                         let arc = Arc::from_raw(ptr);
                         if let Ok(mut guard) = arc.lock() {
                             if let Some(raw) = guard.custom_cursor.take() {
+                                let _ = DestroyIcon(HICON(raw as *mut c_void));
+                            }
+                            for raw in guard.pending_destroy_cursors.drain(..) {
                                 let _ = DestroyIcon(HICON(raw as *mut c_void));
                             }
                         }
@@ -435,11 +452,17 @@ mod win_impl {
             }
             WM_REFRESH_CURSOR => {
                 let mut pt = POINT::default();
-                let over_hwnd =
-                    unsafe { GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == hwnd };
-                let has_focus = unsafe { GetFocus() == hwnd };
-                if over_hwnd || has_focus {
-                    if let Some(state) = get_state_arc(hwnd) {
+                let over_hwnd = unsafe {
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let pt_hwnd = WindowFromPoint(pt);
+                        pt_hwnd == hwnd || IsChild(hwnd, pt_hwnd).as_bool()
+                    } else {
+                        false
+                    }
+                };
+                if let Some(state) = get_state_arc(hwnd) {
+                    drain_pending_destroy_cursors(&state);
+                    if over_hwnd {
                         apply_cursor_for_state(&state);
                     }
                 }
@@ -499,6 +522,7 @@ mod win_impl {
                 scale_mode,
                 pending_high_surrogate: None,
                 custom_cursor: None,
+                pending_destroy_cursors: Vec::new(),
                 cursor_hidden: false,
             }));
 
@@ -611,9 +635,7 @@ mod win_impl {
                     if let Ok(mut guard) = self.state.lock() {
                         guard.cursor_hidden = false;
                         if let Some(raw) = guard.custom_cursor.take() {
-                            unsafe {
-                                let _ = DestroyIcon(HICON(raw as *mut c_void));
-                            }
+                            guard.pending_destroy_cursors.push(raw);
                         }
                     }
                 }
@@ -637,9 +659,7 @@ mod win_impl {
                     {
                         if let Ok(mut guard) = self.state.lock() {
                             if let Some(old) = guard.custom_cursor.replace(new_cursor) {
-                                unsafe {
-                                    let _ = DestroyIcon(HICON(old as *mut c_void));
-                                }
+                                guard.pending_destroy_cursors.push(old);
                             }
                             guard.cursor_hidden = false;
                         } else {

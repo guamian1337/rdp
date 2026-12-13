@@ -54,17 +54,29 @@ impl Win32ViewportPresenter {
     /// shared `ID3D11Device` so `device_handle()` is immediately available for D3D11VA
     /// decoders. If D3D11 initialization fails, seamlessly falls back to `ActiveRenderBackend::Cpu`.
     pub fn new(config: GpuDeviceConfig) -> Self {
+        Self::new_with_shared_device(config, None)
+    }
+
+    /// Creates a new presenter using `config` and an optional pre-existing `SharedD3d11Device`
+    /// so multiple RDP sessions can share a single `ID3D11Device`.
+    pub fn new_with_shared_device(
+        config: GpuDeviceConfig,
+        shared: Option<SharedD3d11Device>,
+    ) -> Self {
         let (shared_device, active_backend) = match config.backend {
             RenderBackend::ForceCpu => (None, ActiveRenderBackend::Cpu),
-            RenderBackend::AutoD3d11 => match SharedD3d11Device::create(&config) {
-                Ok(dev) => (Some(dev), ActiveRenderBackend::D3d11),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "D3D11 device initialization failed; falling back to pure-CPU GDI backend"
-                    );
-                    (None, ActiveRenderBackend::Cpu)
-                }
+            RenderBackend::AutoD3d11 => match shared {
+                Some(dev) => (Some(dev), ActiveRenderBackend::D3d11),
+                None => match SharedD3d11Device::create(&config) {
+                    Ok(dev) => (Some(dev), ActiveRenderBackend::D3d11),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "D3D11 device initialization failed; falling back to pure-CPU GDI backend"
+                        );
+                        (None, ActiveRenderBackend::Cpu)
+                    }
+                },
             },
         };
 
@@ -100,6 +112,16 @@ impl Win32ViewportPresenter {
         self.active_backend
     }
 
+    /// Returns a clone of the underlying `SharedD3d11Device` when D3D11 is active.
+    #[inline]
+    pub fn shared_device(&self) -> Option<SharedD3d11Device> {
+        if self.active_backend == ActiveRenderBackend::D3d11 {
+            self.shared_device.clone()
+        } else {
+            None
+        }
+    }
+
     /// Updates the native Win32 hardware cursor on the attached child viewport `HWND`.
     pub fn set_pointer(&mut self, update: PointerUpdate) {
         if let Some(host) = &self.host {
@@ -130,6 +152,16 @@ impl Win32ViewportPresenter {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn is_cpu_backed_surface(surface: &FrameSurface) -> bool {
+        matches!(
+            surface,
+            FrameSurface::BgraDirty { .. }
+                | FrameSurface::BgraPatches { .. }
+                | FrameSurface::Nv12 { .. }
+        )
     }
 
     fn full_cpu_surface(&self) -> Option<FrameSurface> {
@@ -393,10 +425,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
 
         if !self.last_visible {
             self.dirty_while_hidden = true;
-            if matches!(
-                surface,
-                FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
-            ) {
+            if Self::is_cpu_backed_surface(&surface) {
                 let _ = self.cpu.update_framebuffer(&surface);
             }
             return Ok(PresentStats {
@@ -412,10 +441,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
         self.dirty_while_hidden = false;
 
         if self.pending_host_recreate && self.host.is_none() {
-            if matches!(
-                surface,
-                FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
-            ) {
+            if Self::is_cpu_backed_surface(&surface) {
                 let _ = self.cpu.update_framebuffer(&surface);
             }
             return Ok(PresentStats {
@@ -439,10 +465,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
             if let Some(d3d11) = &mut self.d3d11 {
                 match d3d11.present(&surface, self.scale_mode) {
                     Ok(dirty_rect_count) => {
-                        if matches!(
-                            surface,
-                            FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
-                        ) {
+                        if Self::is_cpu_backed_surface(&surface) {
                             let _ = self.cpu.update_framebuffer(&surface);
                         }
                         return Ok(PresentStats {
@@ -480,10 +503,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
             let (vp_w, vp_h) = host.viewport_size();
             self.cpu
                 .present_to_hwnd(host.hwnd(), vp_w, vp_h, &surface, self.scale_mode)
-        } else if matches!(
-            surface,
-            FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
-        ) {
+        } else if Self::is_cpu_backed_surface(&surface) {
             self.cpu.update_framebuffer(&surface)
         } else {
             Ok(0)
@@ -1053,5 +1073,42 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(parent);
         }
+    }
+
+    #[test]
+    fn cpu_presenter_handles_bgra_patches_and_shared_device_clone() {
+        let mut cpu = CpuPresenter::new();
+        let patch = rdp_core::BgraPatch {
+            rect: DirtyRect::new(2, 1, 2, 2),
+            stride: 8,
+            data: Arc::from(vec![
+                0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, // row 1
+                0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF, // row 2
+            ]),
+        };
+        let count = cpu
+            .update_framebuffer(&FrameSurface::BgraPatches {
+                width: 4,
+                height: 4,
+                patches: vec![patch],
+            })
+            .expect("update_framebuffer BgraPatches");
+        assert_eq!(count, 1);
+        let fb = cpu.framebuffer();
+        assert_eq!(fb.len(), 4 * 4 * 4);
+        assert_eq!(
+            &fb[(1 * 4 + 2) * 4..(1 * 4 + 4) * 4],
+            &[0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF]
+        );
+        assert_eq!(
+            &fb[(2 * 4 + 2) * 4..(2 * 4 + 4) * 4],
+            &[0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF]
+        );
+        assert_eq!(&fb[0..4], &[0, 0, 0, 0]);
+
+        let p1 = Win32ViewportPresenter::new(GpuDeviceConfig::default());
+        let shared = p1.shared_device();
+        let p2 = Win32ViewportPresenter::new_with_shared_device(GpuDeviceConfig::default(), shared);
+        assert_eq!(p1.active_backend(), p2.active_backend());
     }
 }

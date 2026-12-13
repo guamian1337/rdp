@@ -24,7 +24,7 @@ pub use presenter::{
 pub use session::{
     PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig, SessionMetrics, SessionState,
 };
-pub use surface::{D3d11TextureHandle, DirtyRect, FrameSurface, FrameSurfaceKind};
+pub use surface::{BgraPatch, D3d11TextureHandle, DirtyRect, FrameSurface, FrameSurfaceKind};
 
 #[cfg(test)]
 mod tests {

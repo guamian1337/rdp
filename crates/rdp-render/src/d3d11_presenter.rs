@@ -784,6 +784,88 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                     Ok(rects_to_upload.len())
                 }
 
+                FrameSurface::BgraPatches {
+                    width,
+                    height,
+                    patches,
+                } => {
+                    if *width == 0 || *height == 0 {
+                        return Err(CoreError::InvalidArgument(
+                            "BgraPatches frame dimensions must be non-zero".to_string(),
+                        ));
+                    }
+                    if patches.is_empty() {
+                        return Ok(0);
+                    }
+
+                    let upload = Self::ensure_tex_with_srv(
+                        &self.device,
+                        &mut self.bgra_upload,
+                        *width,
+                        *height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    )?;
+                    let srv = upload.srv.clone();
+                    let tex = upload.tex.clone();
+
+                    let mut uploaded_count = 0usize;
+                    for patch in patches {
+                        let r = patch.rect.clamp(*width, *height);
+                        if r.is_empty() {
+                            continue;
+                        }
+                        let min_stride = r.width.saturating_mul(4);
+                        if patch.stride < min_stride {
+                            return Err(CoreError::InvalidArgument(format!(
+                                "BgraPatch stride ({}) < rect width * 4 ({min_stride})",
+                                patch.stride
+                            )));
+                        }
+                        let stride_usize = patch.stride as usize;
+                        let dx = r.x.saturating_sub(patch.rect.x) as usize;
+                        let dy = r.y.saturating_sub(patch.rect.y) as usize;
+                        let start = dy
+                            .saturating_mul(stride_usize)
+                            .saturating_add(dx.saturating_mul(4));
+                        let needed = start
+                            .saturating_add(((r.height - 1) as usize).saturating_mul(stride_usize))
+                            .saturating_add((r.width as usize).saturating_mul(4));
+                        if needed > patch.data.len() {
+                            return Err(CoreError::InvalidArgument(format!(
+                                "BgraPatch buffer too small for rect {r:?}: need {needed}, have {}",
+                                patch.data.len()
+                            )));
+                        }
+                        let dst_box = D3D11_BOX {
+                            left: r.x,
+                            top: r.y,
+                            front: 0,
+                            right: r.x + r.width,
+                            bottom: r.y + r.height,
+                            back: 1,
+                        };
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &tex,
+                                0,
+                                Some(&dst_box),
+                                patch.data.as_ptr().add(start) as *const c_void,
+                                patch.stride,
+                                0,
+                            );
+                        }
+                        uploaded_count += 1;
+                    }
+
+                    if uploaded_count == 0 {
+                        return Ok(0);
+                    }
+
+                    self.last_source = Some(LastPresentedSource::BgraUpload);
+                    self.draw_and_present(*width, *height, scale_mode, &self.ps_bgra, &[Some(srv)])?;
+                    Ok(uploaded_count)
+                }
+
                 FrameSurface::Nv12 {
                     width,
                     height,

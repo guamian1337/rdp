@@ -138,6 +138,14 @@ pub enum FrameSurfaceKind {
     D3d11Texture,
 }
 
+/// Tightly-packed BGRA pixel patch for a single [`DirtyRect`].
+#[derive(Debug, Clone)]
+pub struct BgraPatch {
+    pub rect: DirtyRect,
+    pub stride: u32,
+    pub data: Arc<[u8]>,
+}
+
 /// Unified video/desktop frame surface passed from `rdp-client` to `rdp-render`.
 #[derive(Debug, Clone)]
 pub enum FrameSurface {
@@ -149,6 +157,13 @@ pub enum FrameSurface {
         stride: u32,
         data: Arc<[u8]>,
         dirty_rects: Vec<DirtyRect>,
+    },
+
+    /// Sparse BGRA dirty-rect patches containing only the changed regions' pixel bytes.
+    BgraPatches {
+        width: u32,
+        height: u32,
+        patches: Vec<BgraPatch>,
     },
 
     /// CPU-memory planar NV12 (`Y` + interleaved `UV`) frame, typically from software H.264/AVC420 decode.
@@ -177,6 +192,7 @@ impl FrameSurface {
     pub const fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::BgraDirty { width, height, .. }
+            | Self::BgraPatches { width, height, .. }
             | Self::Nv12 { width, height, .. }
             | Self::D3d11Texture { width, height, .. } => (*width, *height),
         }
@@ -185,7 +201,7 @@ impl FrameSurface {
     #[inline]
     pub const fn kind(&self) -> FrameSurfaceKind {
         match self {
-            Self::BgraDirty { .. } => FrameSurfaceKind::BgraDirty,
+            Self::BgraDirty { .. } | Self::BgraPatches { .. } => FrameSurfaceKind::BgraDirty,
             Self::Nv12 { .. } => FrameSurfaceKind::Nv12,
             Self::D3d11Texture { .. } => FrameSurfaceKind::D3d11Texture,
         }

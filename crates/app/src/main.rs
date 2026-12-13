@@ -15,7 +15,7 @@ use rdp_core::{
     RawHwnd, RdpCommand, RdpEvent, RdpSessionConfig, RenderBackend, ResolutionMode, ScaleMode,
     SessionMetrics, SessionState, ViewportPresenter, ViewportRect,
 };
-use rdp_render::Win32ViewportPresenter;
+use rdp_render::{SharedD3d11Device, Win32ViewportPresenter};
 use rdp_ui::{
     ConnectRequest, ExtensionToolDescriptor, SessionTabDescriptor, WorkbenchUi,
     models::{index_to_resolution_mode, resolution_mode_to_index},
@@ -102,10 +102,15 @@ struct SessionManager {
     viewport_visible: bool,
     default_backend: RenderBackend,
     default_scale_mode: ScaleMode,
+    shared_d3d11: Option<SharedD3d11Device>,
 }
 
 impl SessionManager {
-    fn new(default_backend: RenderBackend, default_scale_mode: ScaleMode) -> Self {
+    fn new(
+        default_backend: RenderBackend,
+        default_scale_mode: ScaleMode,
+        shared_d3d11: Option<SharedD3d11Device>,
+    ) -> Self {
         Self {
             sessions: Vec::new(),
             active_id: None,
@@ -115,6 +120,7 @@ impl SessionManager {
             viewport_visible: false,
             default_backend,
             default_scale_mode,
+            shared_d3d11,
         }
     }
 
@@ -168,7 +174,13 @@ impl SessionManager {
             backend: render_backend,
             ..GpuDeviceConfig::default()
         };
-        let mut presenter_inner = Win32ViewportPresenter::new(gpu_config);
+        let mut presenter_inner = Win32ViewportPresenter::new_with_shared_device(
+            gpu_config,
+            self.shared_d3d11.clone(),
+        );
+        if self.shared_d3d11.is_none() {
+            self.shared_d3d11 = presenter_inner.shared_device();
+        }
         presenter_inner.set_scale_mode(scale_mode);
 
         let runner = match RdpClientRunner::spawn() {
@@ -654,7 +666,7 @@ fn main() -> Result<()> {
     register_seed_non_rdp_modules(&ui);
 
     // Probe initial GPU adapter for UI display before first session connects.
-    {
+    let shared_d3d11 = {
         let probe = Win32ViewportPresenter::new(GpuDeviceConfig {
             backend: saved_settings.default_backend,
             prefer_integrated_gpu: saved_settings.prefer_igpu,
@@ -662,7 +674,8 @@ fn main() -> Result<()> {
         });
         ui.set_render_backend(saved_settings.default_backend);
         ui.set_gpu_adapter(probe.adapter_info().as_ref(), probe.active_backend());
-    }
+        probe.shared_device()
+    };
 
     if let Some(ref mod_id) = cli.module {
         ui.set_active_module(&AppModuleId::from_id_str(mod_id));
@@ -671,6 +684,7 @@ fn main() -> Result<()> {
     let mgr = Rc::new(RefCell::new(SessionManager::new(
         saved_settings.default_backend,
         saved_settings.default_scale_mode,
+        shared_d3d11,
     )));
     SESSION_MGR.with(|cell| {
         *cell.borrow_mut() = Some(Rc::clone(&mgr));
@@ -774,6 +788,7 @@ fn main() -> Result<()> {
         ui.on_backend_changed(move |backend| {
             let mut m = mgr_ref.borrow_mut();
             m.default_backend = backend;
+            let mut new_shared = None;
             if let Some(sess) = m.active_session_mut() {
                 sess.render_backend = backend;
                 let result = {
@@ -784,6 +799,7 @@ fn main() -> Result<()> {
                     let active = p.set_backend(backend);
                     let adapter = p.adapter_info();
                     let dev_handle = p.device_handle();
+                    new_shared = p.shared_device();
                     (active, adapter, dev_handle)
                 };
                 match result.0 {
@@ -801,6 +817,9 @@ fn main() -> Result<()> {
                         app_log(&ui_weak, "ERROR", "render", format!("切换渲染后端失败: {err}"));
                     }
                 }
+            }
+            if m.shared_d3d11.is_none() {
+                m.shared_d3d11 = new_shared;
             }
         });
     }

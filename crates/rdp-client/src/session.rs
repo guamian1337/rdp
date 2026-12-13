@@ -21,9 +21,9 @@ use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, single_sequence_step_read};
 use rdp_core::{
-    ActiveRenderBackend, CoreError, CoreResult, D3d11DeviceHandle, DirtyRect, FrameSurface,
-    InputEvent, PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig, SessionMetrics,
-    SessionState, VideoDecoderHook,
+    ActiveRenderBackend, BgraPatch, CoreError, CoreResult, D3d11DeviceHandle, DirtyRect,
+    FrameSurface, InputEvent, PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig,
+    SessionMetrics, SessionState, VideoDecoderHook,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -703,8 +703,8 @@ async fn next_coalesced_command(
     }
 }
 
-/// Emits a `FrameSurface::BgraDirty` event for an `ActiveStageOutput::GraphicsUpdate`,
-/// using `damage` regions (or falling back to `region` / full frame).
+/// Emits a `FrameSurface::BgraPatches` event for sparse dirty rects (<60% of frame area)
+/// or `FrameSurface::BgraDirty` for full/large updates (>=60% or empty dirty rects).
 fn emit_graphics_update(
     image: &DecodedImage,
     damage: &[ironrdp_pdu::geometry::InclusiveRectangle],
@@ -716,17 +716,56 @@ fn emit_graphics_update(
     let w = u32::from(image.width());
     let h = u32::from(image.height());
     let dirty_rects = damage_regions_to_dirty_rects(damage, Some(region), w, h);
-    let surface = FrameSurface::BgraDirty {
-        width: w,
-        height: h,
-        stride: w.saturating_mul(4),
-        data: Arc::from(image.data()),
-        dirty_rects: if dirty_rects.is_empty() {
-            vec![DirtyRect::full(w, h)]
-        } else {
-            dirty_rects
-        },
+
+    let total_pixels = u64::from(w).saturating_mul(u64::from(h));
+    let dirty_pixels: u64 = dirty_rects
+        .iter()
+        .map(|r| u64::from(r.width).saturating_mul(u64::from(r.height)))
+        .sum();
+
+    let surface = if dirty_rects.is_empty()
+        || total_pixels == 0
+        || dirty_pixels.saturating_mul(100) >= total_pixels.saturating_mul(60)
+    {
+        FrameSurface::BgraDirty {
+            width: w,
+            height: h,
+            stride: w.saturating_mul(4),
+            data: Arc::from(image.data()),
+            dirty_rects: if dirty_rects.is_empty() {
+                vec![DirtyRect::full(w, h)]
+            } else {
+                dirty_rects
+            },
+        }
+    } else {
+        let src = image.data();
+        let src_stride = (w as usize).saturating_mul(4);
+        let mut patches = Vec::with_capacity(dirty_rects.len());
+        for rect in dirty_rects {
+            let row_bytes = (rect.width as usize).saturating_mul(4);
+            let mut buf = Vec::with_capacity(row_bytes.saturating_mul(rect.height as usize));
+            for row in 0..rect.height as usize {
+                let src_offset = (rect.y as usize + row)
+                    .saturating_mul(src_stride)
+                    .saturating_add((rect.x as usize).saturating_mul(4));
+                if let Some(slice) = src.get(src_offset..src_offset + row_bytes) {
+                    buf.extend_from_slice(slice);
+                }
+            }
+            patches.push(BgraPatch {
+                rect,
+                stride: rect.width.saturating_mul(4),
+                data: Arc::from(buf),
+            });
+        }
+        FrameSurface::BgraPatches {
+            width: w,
+            height: h,
+            patches,
+        }
     };
+
     *frames_in_window = frames_in_window.saturating_add(1);
     *total_frames = total_frames.saturating_add(1);
     let _ = event_tx.send(RdpEvent::Frame(surface));
@@ -857,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_graphics_update_sends_dirty_rects_for_software_pointer_region() {
+    fn emit_graphics_update_sends_bgra_patches_for_small_dirty_region() {
         let image = DecodedImage::new(PixelFormat::BgrX32, 128, 128);
         let region = ironrdp_pdu::geometry::InclusiveRectangle {
             left: 10,
@@ -882,17 +921,48 @@ mod tests {
         assert_eq!(total_frames, 1);
         let event = rx.recv().unwrap();
         match event {
-            RdpEvent::Frame(FrameSurface::BgraDirty {
+            RdpEvent::Frame(FrameSurface::BgraPatches {
                 width,
                 height,
-                dirty_rects,
-                ..
+                patches,
             }) => {
                 assert_eq!(width, 128);
                 assert_eq!(height, 128);
-                assert_eq!(dirty_rects, vec![DirtyRect::new(10, 20, 32, 32)]);
+                assert_eq!(patches.len(), 1);
+                assert_eq!(patches[0].rect, DirtyRect::new(10, 20, 32, 32));
+                assert_eq!(patches[0].stride, 32 * 4);
+                assert_eq!(patches[0].data.len(), 32 * 32 * 4);
             }
-            other => panic!("expected BgraDirty frame, got {other:?}"),
+            other => panic!("expected BgraPatches frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn emit_graphics_update_sends_bgra_dirty_for_large_region() {
+        let image = DecodedImage::new(PixelFormat::BgrX32, 100, 100);
+        let region = ironrdp_pdu::geometry::InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 99,
+            bottom: 69,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut frames_in_window = 0;
+        let mut total_frames = 0;
+
+        emit_graphics_update(
+            &image,
+            std::slice::from_ref(&region),
+            &region,
+            &tx,
+            &mut frames_in_window,
+            &mut total_frames,
+        );
+
+        let event = rx.recv().unwrap();
+        assert!(matches!(
+            event,
+            RdpEvent::Frame(FrameSurface::BgraDirty { width: 100, height: 100, .. })
+        ));
     }
 }
