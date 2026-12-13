@@ -226,70 +226,95 @@ impl Yuv444Frame {
         out_buf.clear();
         out_buf.reserve(needed);
 
-        let mut u_stack = [0u8; 4096];
-        let mut v_stack = [0u8; 4096];
+        const STACK_STRIPE_BYTES: usize = 64 * 1024;
+        let stripe_rows = (STACK_STRIPE_BYTES / width).clamp(1, 32).min(height);
+        let stripe_plane_bytes = width * stripe_rows;
+
+        let mut y_stack = [0u8; STACK_STRIPE_BYTES];
+        let mut u_stack = [0u8; STACK_STRIPE_BYTES];
+        let mut v_stack = [0u8; STACK_STRIPE_BYTES];
+        let mut y_heap = Vec::new();
         let mut u_heap = Vec::new();
         let mut v_heap = Vec::new();
-        let (u_row_buf, v_row_buf): (&mut [u8], &mut [u8]) = if width <= 4096 {
-            (&mut u_stack[..width], &mut v_stack[..width])
-        } else {
-            u_heap.resize(width, 0);
-            v_heap.resize(width, 0);
-            (&mut u_heap[..], &mut v_heap[..])
-        };
+        let (y_stripe_buf, u_stripe_buf, v_stripe_buf): (&mut [u8], &mut [u8], &mut [u8]) =
+            if stripe_plane_bytes <= STACK_STRIPE_BYTES {
+                (
+                    &mut y_stack[..stripe_plane_bytes],
+                    &mut u_stack[..stripe_plane_bytes],
+                    &mut v_stack[..stripe_plane_bytes],
+                )
+            } else {
+                y_heap.resize(stripe_plane_bytes, 0);
+                u_heap.resize(stripe_plane_bytes, 0);
+                v_heap.resize(stripe_plane_bytes, 0);
+                (&mut y_heap[..], &mut u_heap[..], &mut v_heap[..])
+            };
 
         let row_width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
         let row_stride = row_width_u32.saturating_mul(4);
         let row_bytes = width * 4;
 
         // SAFETY: `spare_capacity_mut()[..needed]` is valid for writes of `needed` bytes and
-        // `MaybeUninit<u8>` has identical layout to `u8`. Every row is fully written by
+        // `MaybeUninit<u8>` has identical layout to `u8`. Every stripe is fully written by
         // `yuv444_to_bgra`/`yuv444_to_rgba` (or zero-filled on error) before `set_len(needed)`.
         let out_slice = unsafe {
             let spare = out_buf.spare_capacity_mut();
             core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), needed)
         };
 
-        for (row, out) in (top..bottom).zip(out_slice.chunks_exact_mut(row_bytes)) {
-            let line = row * self.stride;
-            let luma = &self.y[line + left..line + right];
-            let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
-            let (u_slice, v_slice) = if row % 2 == 0 {
-                // INVARIANT: the row below is inside the padded planes, because `rows` is even, and so is `row`.
-                let below = line + self.stride;
-                let (u_below, v_below) = (&self.u[below..below + self.stride], &self.v[below..below + self.stride]);
-                let mut col = left;
-                let mut dst_idx = 0;
-                if col % 2 == 1 {
-                    u_row_buf[0] = u[col];
-                    v_row_buf[0] = v[col];
-                    col += 1;
-                    dst_idx = 1;
+        let mut row_start = top;
+        let mut out_offset = 0;
+        while row_start < bottom {
+            let chunk_rows = (bottom - row_start).min(stripe_rows);
+            let chunk_plane_bytes = chunk_rows * width;
+            let chunk_bytes = chunk_rows * row_bytes;
+
+            for r in 0..chunk_rows {
+                let row = row_start + r;
+                let line = row * self.stride;
+                let dst_off = r * width;
+                y_stripe_buf[dst_off..dst_off + width].copy_from_slice(&self.y[line + left..line + right]);
+                let u_dst = &mut u_stripe_buf[dst_off..dst_off + width];
+                let v_dst = &mut v_stripe_buf[dst_off..dst_off + width];
+                let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
+                if row % 2 == 0 {
+                    // INVARIANT: the row below is inside the padded planes, because `rows` is even, and so is `row`.
+                    let below = line + self.stride;
+                    let (u_below, v_below) = (&self.u[below..below + self.stride], &self.v[below..below + self.stride]);
+                    let mut col = left;
+                    let mut dst_idx = 0;
+                    if col % 2 == 1 {
+                        u_dst[0] = u[col];
+                        v_dst[0] = v[col];
+                        col += 1;
+                        dst_idx = 1;
+                    }
+                    let rem_w = width - dst_idx;
+                    if rem_w > 0 {
+                        reverse_filter_row(&u[col..], &u_below[col..], &mut u_dst[dst_idx..]);
+                        reverse_filter_row(&v[col..], &v_below[col..], &mut v_dst[dst_idx..]);
+                    }
+                } else {
+                    u_dst.copy_from_slice(&u[left..right]);
+                    v_dst.copy_from_slice(&v[left..right]);
                 }
-                let rem_w = width - dst_idx;
-                if rem_w > 0 {
-                    reverse_filter_row(&u[col..], &u_below[col..], &mut u_row_buf[dst_idx..]);
-                    reverse_filter_row(&v[col..], &v_below[col..], &mut v_row_buf[dst_idx..]);
-                }
-                (&*u_row_buf, &*v_row_buf)
-            } else {
-                (&u[left..right], &v[left..right])
-            };
+            }
 
             let planar = yuvutils_rs::YuvPlanarImage {
-                y_plane: luma,
+                y_plane: &y_stripe_buf[..chunk_plane_bytes],
                 y_stride: row_width_u32,
-                u_plane: u_slice,
+                u_plane: &u_stripe_buf[..chunk_plane_bytes],
                 u_stride: row_width_u32,
-                v_plane: v_slice,
+                v_plane: &v_stripe_buf[..chunk_plane_bytes],
                 v_stride: row_width_u32,
                 width: row_width_u32,
-                height: 1,
+                height: u32::try_from(chunk_rows).unwrap_or(u32::MAX),
             };
+            let out_chunk = &mut out_slice[out_offset..out_offset + chunk_bytes];
             let res = if bgra {
                 yuvutils_rs::yuv444_to_bgra(
                     &planar,
-                    out,
+                    out_chunk,
                     row_stride,
                     yuvutils_rs::YuvRange::Full,
                     yuvutils_rs::YuvStandardMatrix::Bt709,
@@ -297,15 +322,18 @@ impl Yuv444Frame {
             } else {
                 yuvutils_rs::yuv444_to_rgba(
                     &planar,
-                    out,
+                    out_chunk,
                     row_stride,
                     yuvutils_rs::YuvRange::Full,
                     yuvutils_rs::YuvStandardMatrix::Bt709,
                 )
             };
             if res.is_err() {
-                out.fill(0);
+                out_chunk.fill(0);
             }
+
+            row_start += chunk_rows;
+            out_offset += chunk_bytes;
         }
 
         // SAFETY: All `needed` bytes of `out_slice` were initialized in the loop above.
@@ -518,10 +546,10 @@ fn v2_view_width(view: &Yuv420Frame) -> usize {
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
 fn upsample_2x_row(src: &[u8], dst: &mut [u8]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if dst.len() >= 32 && src.len() >= 16 {
-            // SAFETY: `avx2` target_feature is enabled at compile time (and checked by cfg).
+        if dst.len() >= 32 && src.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime CPUID check confirmed AVX2 support.
             unsafe { upsample_2x_row_avx2(src, dst) };
             return;
         }
@@ -541,7 +569,7 @@ fn upsample_2x_row_scalar(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn upsample_2x_row_avx2(src: &[u8], dst: &mut [u8]) {
     use core::arch::x86_64::*;
@@ -571,10 +599,14 @@ unsafe fn upsample_2x_row_avx2(src: &[u8], dst: &mut [u8]) {
 }
 
 fn reverse_filter_row(top: &[u8], below: &[u8], dst: &mut [u8]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if dst.len() >= 32 && top.len() >= 32 && below.len() >= 32 {
-            // SAFETY: `avx2` target_feature is enabled at compile time.
+        if dst.len() >= 32
+            && top.len() >= 32
+            && below.len() >= 32
+            && std::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: Runtime CPUID check confirmed AVX2 support.
             unsafe { reverse_filter_row_avx2(top, below, dst) };
             return;
         }
@@ -595,7 +627,7 @@ fn reverse_filter_row_scalar(top: &[u8], below: &[u8], dst: &mut [u8], start: us
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn reverse_filter_row_avx2(top: &[u8], below: &[u8], dst: &mut [u8]) {
     use core::arch::x86_64::*;

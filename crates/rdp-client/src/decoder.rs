@@ -122,6 +122,86 @@ impl FfmpegH264Decoder {
         }
         Ok(out)
     }
+
+    fn raw_frame_to_yuv420(frame: &ffmpeg_ffi::FfmpegDecodedFrame) -> DecoderResult<Yuv420Frame> {
+        let width_u16 = u16::try_from(frame.width)
+            .map_err(|_| DecoderError::msg("decoded width exceeds u16::MAX"))?;
+        let height_u16 = u16::try_from(frame.height)
+            .map_err(|_| DecoderError::msg("decoded height exceeds u16::MAX"))?;
+        let w = usize::from(width_u16);
+        let h = usize::from(height_u16);
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+
+        let y_stride = usize::try_from(frame.linesize[0])
+            .map_err(|_| DecoderError::msg("negative Y stride"))?;
+        if frame.data[0].is_null() || y_stride < w {
+            return Err(DecoderError::msg("invalid Y plane"));
+        }
+        let y_src = unsafe {
+            std::slice::from_raw_parts(frame.data[0], y_stride.saturating_mul(h))
+        };
+        let mut y = Vec::with_capacity(w.saturating_mul(h));
+        for row in 0..h {
+            let off = row.saturating_mul(y_stride);
+            y.extend_from_slice(&y_src[off..off + w]);
+        }
+
+        let mut u = Vec::with_capacity(cw.saturating_mul(ch));
+        let mut v = Vec::with_capacity(cw.saturating_mul(ch));
+
+        match frame.format {
+            0 => {
+                // YUV420P
+                let u_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative U stride"))?;
+                let v_stride = usize::try_from(frame.linesize[2])
+                    .map_err(|_| DecoderError::msg("negative V stride"))?;
+                if frame.data[1].is_null()
+                    || frame.data[2].is_null()
+                    || u_stride < cw
+                    || v_stride < cw
+                {
+                    return Err(DecoderError::msg("invalid U/V planes"));
+                }
+                let u_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[1], u_stride.saturating_mul(ch))
+                };
+                let v_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[2], v_stride.saturating_mul(ch))
+                };
+                for row in 0..ch {
+                    let u_off = row.saturating_mul(u_stride);
+                    let v_off = row.saturating_mul(v_stride);
+                    u.extend_from_slice(&u_src[u_off..u_off + cw]);
+                    v.extend_from_slice(&v_src[v_off..v_off + cw]);
+                }
+            }
+            1 => {
+                // NV12 -> de-interleave UV
+                let uv_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative UV stride"))?;
+                if frame.data[1].is_null() || uv_stride < cw.saturating_mul(2) {
+                    return Err(DecoderError::msg("invalid NV12 UV plane"));
+                }
+                let uv_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[1], uv_stride.saturating_mul(ch))
+                };
+                for row in 0..ch {
+                    let off = row.saturating_mul(uv_stride);
+                    for pair in uv_src[off..off + cw * 2].chunks_exact(2) {
+                        u.push(pair[0]);
+                        v.push(pair[1]);
+                    }
+                }
+            }
+            other => {
+                return Err(DecoderError::msg(format!("unsupported pixel format {other}")));
+            }
+        }
+
+        Yuv420Frame::new(width_u16, height_u16, y, w, u, v, cw)
+    }
 }
 
 #[cfg(windows)]
@@ -235,87 +315,53 @@ impl H264Decoder for FfmpegH264Decoder {
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         let frame = self.decode_raw(data)?;
-        let width_u16 = u16::try_from(frame.width)
-            .map_err(|_| DecoderError::msg("decoded width exceeds u16::MAX"))?;
-        let height_u16 = u16::try_from(frame.height)
-            .map_err(|_| DecoderError::msg("decoded height exceeds u16::MAX"))?;
-        let w = usize::from(width_u16);
-        let h = usize::from(height_u16);
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-
-        let y_stride = usize::try_from(frame.linesize[0])
-            .map_err(|_| DecoderError::msg("negative Y stride"))?;
-        if frame.data[0].is_null() || y_stride < w {
-            return Err(DecoderError::msg("invalid Y plane"));
-        }
-        let y_src = unsafe {
-            std::slice::from_raw_parts(frame.data[0], y_stride.saturating_mul(h))
-        };
-        let mut y = Vec::with_capacity(w.saturating_mul(h));
-        for row in 0..h {
-            let off = row.saturating_mul(y_stride);
-            y.extend_from_slice(&y_src[off..off + w]);
-        }
-
-        let mut u = Vec::with_capacity(cw.saturating_mul(ch));
-        let mut v = Vec::with_capacity(cw.saturating_mul(ch));
-
-        match frame.format {
-            0 => {
-                // YUV420P
-                let u_stride = usize::try_from(frame.linesize[1])
-                    .map_err(|_| DecoderError::msg("negative U stride"))?;
-                let v_stride = usize::try_from(frame.linesize[2])
-                    .map_err(|_| DecoderError::msg("negative V stride"))?;
-                if frame.data[1].is_null()
-                    || frame.data[2].is_null()
-                    || u_stride < cw
-                    || v_stride < cw
-                {
-                    return Err(DecoderError::msg("invalid U/V planes"));
-                }
-                let u_src = unsafe {
-                    std::slice::from_raw_parts(frame.data[1], u_stride.saturating_mul(ch))
-                };
-                let v_src = unsafe {
-                    std::slice::from_raw_parts(frame.data[2], v_stride.saturating_mul(ch))
-                };
-                for row in 0..ch {
-                    let u_off = row.saturating_mul(u_stride);
-                    let v_off = row.saturating_mul(v_stride);
-                    u.extend_from_slice(&u_src[u_off..u_off + cw]);
-                    v.extend_from_slice(&v_src[v_off..v_off + cw]);
-                }
-            }
-            1 => {
-                // NV12 -> de-interleave UV
-                let uv_stride = usize::try_from(frame.linesize[1])
-                    .map_err(|_| DecoderError::msg("negative UV stride"))?;
-                if frame.data[1].is_null() || uv_stride < cw.saturating_mul(2) {
-                    return Err(DecoderError::msg("invalid NV12 UV plane"));
-                }
-                let uv_src = unsafe {
-                    std::slice::from_raw_parts(frame.data[1], uv_stride.saturating_mul(ch))
-                };
-                for row in 0..ch {
-                    let off = row.saturating_mul(uv_stride);
-                    for pair in uv_src[off..off + cw * 2].chunks_exact(2) {
-                        u.push(pair[0]);
-                        v.push(pair[1]);
-                    }
-                }
-            }
-            other => {
-                return Err(DecoderError::msg(format!("unsupported pixel format {other}")));
-            }
-        }
-
-        Yuv420Frame::new(width_u16, height_u16, y, w, u, v, cw)
+        Self::raw_frame_to_yuv420(&frame)
     }
 
     fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
-        *out = self.decode_yuv420(data)?;
+        let frame = self.decode_raw(data)?;
+        if frame.format == 0 {
+            let width_u16 = u16::try_from(frame.width)
+                .map_err(|_| DecoderError::msg("decoded width exceeds u16::MAX"))?;
+            let height_u16 = u16::try_from(frame.height)
+                .map_err(|_| DecoderError::msg("decoded height exceeds u16::MAX"))?;
+            let w = usize::from(width_u16);
+            let h = usize::from(height_u16);
+            let cw = w.div_ceil(2);
+            let ch = h.div_ceil(2);
+            let y_stride = usize::try_from(frame.linesize[0])
+                .map_err(|_| DecoderError::msg("negative Y stride"))?;
+            let u_stride = usize::try_from(frame.linesize[1])
+                .map_err(|_| DecoderError::msg("negative U stride"))?;
+            let v_stride = usize::try_from(frame.linesize[2])
+                .map_err(|_| DecoderError::msg("negative V stride"))?;
+            if frame.data[0].is_null()
+                || frame.data[1].is_null()
+                || frame.data[2].is_null()
+                || y_stride < w
+                || u_stride < cw
+                || v_stride < cw
+            {
+                return Err(DecoderError::msg("invalid U/V planes"));
+            }
+            if u_stride == v_stride {
+                let y_len = y_stride
+                    .checked_mul(h)
+                    .ok_or_else(|| DecoderError::msg("Y plane size overflow"))?;
+                let uv_len = u_stride
+                    .checked_mul(ch)
+                    .ok_or_else(|| DecoderError::msg("UV plane size overflow"))?;
+                let (y_src, u_src, v_src) = unsafe {
+                    (
+                        std::slice::from_raw_parts(frame.data[0], y_len),
+                        std::slice::from_raw_parts(frame.data[1], uv_len),
+                        std::slice::from_raw_parts(frame.data[2], uv_len),
+                    )
+                };
+                return out.refill(width_u16, height_u16, y_src, y_stride, u_src, v_src, u_stride);
+            }
+        }
+        *out = Self::raw_frame_to_yuv420(&frame)?;
         Ok(())
     }
 
