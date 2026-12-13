@@ -224,17 +224,74 @@ impl SessionManager {
             .spawn(move || {
                 let mut last_present_ui_push = Instant::now() - Duration::from_secs(1);
                 let mut last_metrics_ui_push = Instant::now() - Duration::from_secs(1);
+                let mut last_present_at = Instant::now() - Duration::from_millis(16);
+                let mut pending_event: Option<RdpEvent> = None;
 
-                while let Ok(event) = event_rx.recv() {
+                loop {
+                    let event = match pending_event.take() {
+                        Some(ev) => ev,
+                        None => match event_rx.recv() {
+                            Ok(ev) => ev,
+                            Err(_) => break,
+                        },
+                    };
                     match event {
-                        RdpEvent::Frame(surface) => {
-                            let kind = surface.kind();
+                        RdpEvent::Frame(first) => {
+                            let mut frames = vec![first];
+                            let deadline = last_present_at + Duration::from_millis(16);
+
+                            // Drain any already-queued frames, and if we're within the 16ms
+                            // 60fps frame window, coalesce additional frames until the tick.
+                            loop {
+                                let next = match event_rx.try_recv() {
+                                    Ok(ev) => Some(ev),
+                                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                                        let now = Instant::now();
+                                        if now < deadline && frames.len() < 64 {
+                                            event_rx.recv_deadline(deadline).ok()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+                                };
+                                let Some(ev) = next else { break };
+                                match ev {
+                                    RdpEvent::Frame(surface) => {
+                                        frames.push(surface);
+                                        if frames.len() >= 64 {
+                                            break;
+                                        }
+                                    }
+                                    RdpEvent::Pointer(update) => {
+                                        let mut p = presenter_for_thread
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        p.set_pointer(update);
+                                    }
+                                    RdpEvent::DesktopResized { width, height } => {
+                                        if let Ok(mut p) = presenter_for_thread.lock() {
+                                            p.set_remote_resolution(width, height);
+                                        }
+                                    }
+                                    other => {
+                                        pending_event = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let kind = frames
+                                .last()
+                                .map(|f| f.kind())
+                                .unwrap_or(FrameSurfaceKind::BgraDirty);
                             let present_res = {
                                 let mut p = presenter_for_thread
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                p.present(surface)
+                                p.present_batch(&frames)
                             };
+                            last_present_at = Instant::now();
 
                             match present_res {
                                 Ok(stats) => {

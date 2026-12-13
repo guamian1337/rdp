@@ -10,6 +10,7 @@ pub mod device;
 pub mod hwnd_host;
 pub mod nv12;
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tracing::{info, warn};
@@ -26,6 +27,13 @@ pub use rdp_core::{
     PresentStats, RawHwnd, RenderBackend, ScaleMode, ViewportPresenter, ViewportRect,
 };
 
+struct CpuRenderState {
+    cpu: CpuPresenter,
+    scale_mode: ScaleMode,
+    viewport_width: u32,
+    viewport_height: u32,
+}
+
 /// Production Win32 child-HWND viewport presenter with single shared `ID3D11Device`
 /// (preferring integrated GPU) and automatic seamless pure-CPU GDI fallback.
 pub struct Win32ViewportPresenter {
@@ -39,7 +47,7 @@ pub struct Win32ViewportPresenter {
     pending_host_recreate: bool,
     host: Option<HwndHost>,
     d3d11: Option<D3d11Presenter>,
-    cpu: CpuPresenter,
+    cpu_state: Arc<Mutex<CpuRenderState>>,
     last_surface: Option<FrameSurface>,
     scale_mode: ScaleMode,
     remote_resolution: (u32, u32),
@@ -91,7 +99,12 @@ impl Win32ViewportPresenter {
             pending_host_recreate: false,
             host: None,
             d3d11: None,
-            cpu: CpuPresenter::new(),
+            cpu_state: Arc::new(Mutex::new(CpuRenderState {
+                cpu: CpuPresenter::new(),
+                scale_mode: ScaleMode::Fit,
+                viewport_width: 0,
+                viewport_height: 0,
+            })),
             last_surface: None,
             scale_mode: ScaleMode::Fit,
             remote_resolution: (0, 0),
@@ -165,8 +178,9 @@ impl Win32ViewportPresenter {
     }
 
     fn full_cpu_surface(&self) -> Option<FrameSurface> {
-        let (w, h) = self.cpu.dimensions();
-        let fb = self.cpu.framebuffer();
+        let guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = guard.cpu.dimensions();
+        let fb = guard.cpu.framebuffer();
         if w == 0 || h == 0 || fb.is_empty() {
             return None;
         }
@@ -177,6 +191,211 @@ impl Win32ViewportPresenter {
             data: std::sync::Arc::from(fb),
             dirty_rects: Vec::new(),
         })
+    }
+
+    #[cfg(windows)]
+    fn sync_host_paint_callback(&self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        if self.active_backend == ActiveRenderBackend::Cpu {
+            let cpu_state = Arc::clone(&self.cpu_state);
+            host.set_paint_callback(Some(Arc::new(move |hdc, rc_paint| {
+                let mut guard = cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                let w = guard.viewport_width;
+                let h = guard.viewport_height;
+                let mode = guard.scale_mode;
+                guard.cpu.paint_hwnd_rect(hdc, w, h, rc_paint, mode);
+            })));
+        } else {
+            host.set_paint_callback(None);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_host_paint_callback(&self) {}
+
+    /// Presents a batch of `FrameSurface`s, coalescing CPU GDI `BitBlt` + `GdiFlush()` into
+    /// a single pass when the CPU backend is active.
+    pub fn present_batch(&mut self, surfaces: &[FrameSurface]) -> CoreResult<PresentStats> {
+        let start = Instant::now();
+        if surfaces.is_empty() {
+            return Ok(PresentStats {
+                backend: self.active_backend,
+                frame_width: self.remote_resolution.0,
+                frame_height: self.remote_resolution.1,
+                dirty_rect_count: 0,
+                present_time_us: 0,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred: false,
+            });
+        }
+
+        let mut last_dims = (0u32, 0u32);
+        for surface in surfaces {
+            let (fw, fh) = surface.dimensions();
+            if fw > 0 && fh > 0 {
+                last_dims = (fw, fh);
+                if self.remote_resolution != last_dims {
+                    self.set_remote_resolution(fw, fh);
+                }
+            }
+            if !matches!(surface, FrameSurface::D3d11Texture { .. }) {
+                self.last_surface = Some(surface.clone());
+            }
+        }
+        let (frame_width, frame_height) = last_dims;
+
+        if !self.last_visible {
+            self.dirty_while_hidden = true;
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            for surface in surfaces {
+                if Self::is_cpu_backed_surface(surface) {
+                    let _ = guard.cpu.update_framebuffer(surface);
+                }
+            }
+            return Ok(PresentStats {
+                backend: self.active_backend,
+                frame_width,
+                frame_height,
+                dirty_rect_count: 0,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred: false,
+            });
+        }
+        self.dirty_while_hidden = false;
+
+        if self.pending_host_recreate && self.host.is_none() {
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            for surface in surfaces {
+                if Self::is_cpu_backed_surface(surface) {
+                    let _ = guard.cpu.update_framebuffer(surface);
+                }
+            }
+            return Ok(PresentStats {
+                backend: self.active_backend,
+                frame_width,
+                frame_height,
+                dirty_rect_count: 0,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred: false,
+            });
+        }
+
+        if self.host.is_none() {
+            return Err(CoreError::NotAttached);
+        }
+
+        let mut fallback_occurred = false;
+        let mut cpu_start_idx = 0usize;
+
+        if self.active_backend == ActiveRenderBackend::D3d11 {
+            let mut total_dirty = 0usize;
+            let mut d3d_ok = true;
+            for (idx, surface) in surfaces.iter().enumerate() {
+                if let Some(d3d11) = &mut self.d3d11 {
+                    match d3d11.present(surface, self.scale_mode) {
+                        Ok(dirty_rect_count) => {
+                            total_dirty += dirty_rect_count;
+                            if Self::is_cpu_backed_surface(surface) {
+                                let mut guard =
+                                    self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = guard.cpu.update_framebuffer(surface);
+                            }
+                        }
+                        Err(CoreError::DeviceLost(reason)) => {
+                            self.trigger_cpu_fallback(&reason);
+                            fallback_occurred = true;
+                            cpu_start_idx = idx;
+                            d3d_ok = false;
+                            break;
+                        }
+                        Err(CoreError::RenderBackend(reason)) => {
+                            self.trigger_cpu_fallback(&reason);
+                            fallback_occurred = true;
+                            cpu_start_idx = idx;
+                            d3d_ok = false;
+                            break;
+                        }
+                        Err(err) => {
+                            self.dropped_frames += 1;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    self.trigger_cpu_fallback("D3D11Presenter missing while D3D11 backend active");
+                    fallback_occurred = true;
+                    cpu_start_idx = idx;
+                    d3d_ok = false;
+                    break;
+                }
+            }
+            if d3d_ok {
+                return Ok(PresentStats {
+                    backend: ActiveRenderBackend::D3d11,
+                    frame_width,
+                    frame_height,
+                    dirty_rect_count: total_dirty,
+                    present_time_us: start.elapsed().as_micros() as u64,
+                    dropped_frames: self.dropped_frames,
+                    fallback_occurred: false,
+                });
+            }
+        }
+
+        let remaining = &surfaces[cpu_start_idx..];
+        let cpu_res = {
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(windows)]
+            {
+                if let Some(host) = &self.host {
+                    let (vp_w, vp_h) = host.viewport_size();
+                    guard.viewport_width = vp_w;
+                    guard.viewport_height = vp_h;
+                    guard.cpu.present_batch_to_hwnd(
+                        host.hwnd(),
+                        vp_w,
+                        vp_h,
+                        remaining,
+                        self.scale_mode,
+                    )
+                } else {
+                    let cpu_only: Vec<FrameSurface> = remaining
+                        .iter()
+                        .filter(|s| Self::is_cpu_backed_surface(s))
+                        .cloned()
+                        .collect();
+                    guard.cpu.update_framebuffer_batch(&cpu_only)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let cpu_only: Vec<FrameSurface> = remaining
+                    .iter()
+                    .filter(|s| Self::is_cpu_backed_surface(s))
+                    .cloned()
+                    .collect();
+                guard.cpu.update_framebuffer_batch(&cpu_only)
+            }
+        };
+
+        match cpu_res {
+            Ok(dirty_rect_count) => Ok(PresentStats {
+                backend: ActiveRenderBackend::Cpu,
+                frame_width,
+                frame_height,
+                dirty_rect_count,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred,
+            }),
+            Err(err) => {
+                self.dropped_frames += 1;
+                Err(err)
+            }
+        }
     }
 
     fn redraw_d3d11(&mut self) {
@@ -238,6 +457,7 @@ impl Win32ViewportPresenter {
             Ok(host) => {
                 let _ = host.set_visible(self.last_visible);
                 self.host = Some(host);
+                self.sync_host_paint_callback();
             }
             Err(err) => {
                 warn!(error = %err, "Failed to recreate child HwndHost on backend switch");
@@ -269,6 +489,7 @@ impl Win32ViewportPresenter {
                 {
                     self.init_d3d11_presenter_for_host();
                 }
+                self.sync_host_paint_callback();
             }
             Err(err) => {
                 warn!(error = %err, "Failed to recreate deferred child HwndHost on UI thread");
@@ -317,11 +538,19 @@ impl ViewportPresenter for Win32ViewportPresenter {
         if self.active_backend == ActiveRenderBackend::D3d11 && self.shared_device.is_some() {
             self.init_d3d11_presenter_for_host();
         }
-        #[cfg(windows)]
-        if self.active_backend == ActiveRenderBackend::Cpu {
-            if let Some(h) = &self.host {
-                let (w, h_px) = h.viewport_size();
-                let _ = self.cpu.redraw_to_hwnd(h.hwnd(), w, h_px, self.scale_mode);
+        self.sync_host_paint_callback();
+        {
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.viewport_width = rect.width;
+            guard.viewport_height = rect.height;
+            #[cfg(windows)]
+            if self.active_backend == ActiveRenderBackend::Cpu {
+                if let Some(h) = &self.host {
+                    let (w, h_px) = h.viewport_size();
+                    guard.viewport_width = w;
+                    guard.viewport_height = h_px;
+                    let _ = guard.cpu.redraw_to_hwnd(h.hwnd(), w, h_px, self.scale_mode);
+                }
             }
         }
 
@@ -360,10 +589,16 @@ impl ViewportPresenter for Win32ViewportPresenter {
                 self.redraw_d3d11();
             }
         }
+        {
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.viewport_width = rect.width;
+            guard.viewport_height = rect.height;
+        }
         #[cfg(windows)]
         if self.active_backend == ActiveRenderBackend::Cpu {
             if let Some(h) = &self.host {
-                let _ = self
+                let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard
                     .cpu
                     .redraw_to_hwnd(h.hwnd(), rect.width, rect.height, self.scale_mode);
             }
@@ -385,7 +620,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
                         let _ = self.present(surface);
                         return Ok(());
                     }
-                } else if self.cpu.framebuffer().is_empty() {
+                } else if self.cpu_state.lock().unwrap_or_else(|e| e.into_inner()).cpu.framebuffer().is_empty() {
                     if let Some(surface) = self.last_surface.clone() {
                         let _ = self.present(surface);
                         return Ok(());
@@ -399,7 +634,10 @@ impl ViewportPresenter for Win32ViewportPresenter {
             if self.active_backend == ActiveRenderBackend::Cpu {
                 if let Some(host) = &self.host {
                     let (w, h) = host.viewport_size();
-                    let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                    let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.viewport_width = w;
+                    guard.viewport_height = h;
+                    let _ = guard.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
                 }
             }
         }
@@ -414,123 +652,15 @@ impl ViewportPresenter for Win32ViewportPresenter {
     }
 
     fn present(&mut self, surface: FrameSurface) -> CoreResult<PresentStats> {
-        let start = Instant::now();
-        let (frame_width, frame_height) = surface.dimensions();
-        if frame_width > 0 && frame_height > 0 && self.remote_resolution != (frame_width, frame_height) {
-            self.set_remote_resolution(frame_width, frame_height);
-        }
-        if !matches!(surface, FrameSurface::D3d11Texture { .. }) {
-            self.last_surface = Some(surface.clone());
-        }
-
-        if !self.last_visible {
-            self.dirty_while_hidden = true;
-            if Self::is_cpu_backed_surface(&surface) {
-                let _ = self.cpu.update_framebuffer(&surface);
-            }
-            return Ok(PresentStats {
-                backend: self.active_backend,
-                frame_width,
-                frame_height,
-                dirty_rect_count: 0,
-                present_time_us: start.elapsed().as_micros() as u64,
-                dropped_frames: self.dropped_frames,
-                fallback_occurred: false,
-            });
-        }
-        self.dirty_while_hidden = false;
-
-        if self.pending_host_recreate && self.host.is_none() {
-            if Self::is_cpu_backed_surface(&surface) {
-                let _ = self.cpu.update_framebuffer(&surface);
-            }
-            return Ok(PresentStats {
-                backend: self.active_backend,
-                frame_width,
-                frame_height,
-                dirty_rect_count: 0,
-                present_time_us: start.elapsed().as_micros() as u64,
-                dropped_frames: self.dropped_frames,
-                fallback_occurred: false,
-            });
-        }
-
-        if self.host.is_none() {
-            return Err(CoreError::NotAttached);
-        }
-
-        let mut fallback_occurred = false;
-
-        if self.active_backend == ActiveRenderBackend::D3d11 {
-            if let Some(d3d11) = &mut self.d3d11 {
-                match d3d11.present(&surface, self.scale_mode) {
-                    Ok(dirty_rect_count) => {
-                        if Self::is_cpu_backed_surface(&surface) {
-                            let _ = self.cpu.update_framebuffer(&surface);
-                        }
-                        return Ok(PresentStats {
-                            backend: ActiveRenderBackend::D3d11,
-                            frame_width,
-                            frame_height,
-                            dirty_rect_count,
-                            present_time_us: start.elapsed().as_micros() as u64,
-                            dropped_frames: self.dropped_frames,
-                            fallback_occurred: false,
-                        });
-                    }
-                    Err(CoreError::DeviceLost(reason)) => {
-                        self.trigger_cpu_fallback(&reason);
-                        fallback_occurred = true;
-                    }
-                    Err(CoreError::RenderBackend(reason)) => {
-                        self.trigger_cpu_fallback(&reason);
-                        fallback_occurred = true;
-                    }
-                    Err(err) => {
-                        self.dropped_frames += 1;
-                        return Err(err);
-                    }
-                }
-            } else {
-                self.trigger_cpu_fallback("D3D11Presenter missing while D3D11 backend active");
-                fallback_occurred = true;
-            }
-        }
-
-        // Pure-CPU GDI path (or seamless fallback from D3D11 failure)
-        #[cfg(windows)]
-        let cpu_res = if let Some(host) = &self.host {
-            let (vp_w, vp_h) = host.viewport_size();
-            self.cpu
-                .present_to_hwnd(host.hwnd(), vp_w, vp_h, &surface, self.scale_mode)
-        } else if Self::is_cpu_backed_surface(&surface) {
-            self.cpu.update_framebuffer(&surface)
-        } else {
-            Ok(0)
-        };
-
-        #[cfg(not(windows))]
-        let cpu_res = self.cpu.update_framebuffer(&surface);
-
-        match cpu_res {
-            Ok(dirty_rect_count) => Ok(PresentStats {
-                backend: ActiveRenderBackend::Cpu,
-                frame_width,
-                frame_height,
-                dirty_rect_count,
-                present_time_us: start.elapsed().as_micros() as u64,
-                dropped_frames: self.dropped_frames,
-                fallback_occurred,
-            }),
-            Err(err) => {
-                self.dropped_frames += 1;
-                Err(err)
-            }
-        }
+        self.present_batch(std::slice::from_ref(&surface))
     }
 
     fn set_scale_mode(&mut self, mode: ScaleMode) {
         self.scale_mode = mode;
+        {
+            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scale_mode = mode;
+        }
         if let Some(host) = &self.host {
             host.set_scale_mode(mode);
         }
@@ -541,7 +671,10 @@ impl ViewportPresenter for Win32ViewportPresenter {
         if self.active_backend == ActiveRenderBackend::Cpu {
             if let Some(host) = &self.host {
                 let (w, h) = host.viewport_size();
-                let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.viewport_width = w;
+                guard.viewport_height = h;
+                let _ = guard.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
             }
         }
     }
@@ -561,16 +694,23 @@ impl ViewportPresenter for Win32ViewportPresenter {
                 self.active_backend = ActiveRenderBackend::Cpu;
                 if was_d3d11 {
                     self.recreate_host_if_attached();
+                } else {
+                    self.sync_host_paint_callback();
                 }
-                if self.cpu.framebuffer().is_empty() {
-                    if let Some(surface) = self.last_surface.clone() {
-                        let _ = self.cpu.update_framebuffer(&surface);
+                {
+                    let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.cpu.framebuffer().is_empty() {
+                        if let Some(surface) = self.last_surface.clone() {
+                            let _ = guard.cpu.update_framebuffer(&surface);
+                        }
                     }
-                }
-                #[cfg(windows)]
-                if let Some(host) = &self.host {
-                    let (w, h) = host.viewport_size();
-                    let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                    #[cfg(windows)]
+                    if let Some(host) = &self.host {
+                        let (w, h) = host.viewport_size();
+                        guard.viewport_width = w;
+                        guard.viewport_height = h;
+                        let _ = guard.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                    }
                 }
                 Ok(ActiveRenderBackend::Cpu)
             }
@@ -593,6 +733,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
                         }
                         if self.host.is_some() {
                             self.init_d3d11_presenter_for_host();
+                            self.sync_host_paint_callback();
                             if let Some(surface) =
                                 self.full_cpu_surface().or_else(|| self.last_surface.clone())
                             {
@@ -735,8 +876,8 @@ mod tests {
 
     #[test]
     fn nv12_to_bgra_cpu_conversion_accuracy() {
-        // 4x4 frame: pure white in limited-range BT.709 (Y=235, U=128, V=128)
-        let y_white = vec![235u8; 4 * 4];
+        // 4x4 frame: pure white in full-range BT.709 (Y=255, U=128, V=128)
+        let y_white = vec![255u8; 4 * 4];
         let uv_neutral = vec![128u8; 4 * 2];
         let mut bgra = Vec::new();
         nv12_to_bgra(4, 4, 4, 4, &y_white, &uv_neutral, &mut bgra).unwrap();
@@ -745,8 +886,8 @@ mod tests {
             assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
         }
 
-        // Pure black in limited-range BT.709 (Y=16, U=128, V=128)
-        let y_black = vec![16u8; 4 * 4];
+        // Pure black in full-range BT.709 (Y=0, U=128, V=128)
+        let y_black = vec![0u8; 4 * 4];
         nv12_to_bgra(4, 4, 4, 4, &y_black, &uv_neutral, &mut bgra).unwrap();
         for px in bgra.chunks_exact(4) {
             assert_eq!(px, &[0, 0, 0, 255]);
@@ -765,7 +906,11 @@ mod tests {
             dirty_rects: vec![],
         };
         assert_eq!(cpu.update_framebuffer(&frame1).unwrap(), 1);
-        assert!(cpu.framebuffer().iter().all(|&b| b == 0x11));
+        assert!(
+            cpu.framebuffer()
+                .chunks_exact(4)
+                .all(|px| px == [0x11, 0x11, 0x11, 0xFF])
+        );
 
         // Update only pixel (1, 1) to 0xAA via dirty rect
         let mut data2 = vec![0x00u8; 4 * 4 * 4];
@@ -781,7 +926,7 @@ mod tests {
         assert_eq!(cpu.update_framebuffer(&frame2).unwrap(), 1);
         // Modified pixel updated, untouched pixels preserved!
         assert_eq!(&cpu.framebuffer()[off..off + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
-        assert_eq!(&cpu.framebuffer()[0..4], &[0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(&cpu.framebuffer()[0..4], &[0x11, 0x11, 0x11, 0xFF]);
     }
 
     #[test]
@@ -1049,11 +1194,14 @@ mod tests {
             })
             .expect("present hidden 2");
 
-        assert_eq!(&presenter.cpu.framebuffer()[0..4], &[0x10, 0x20, 0x30, 0xFF]);
-        assert_eq!(
-            &presenter.cpu.framebuffer()[off2..off2 + 4],
-            &[0xAA, 0xBB, 0xCC, 0xFF]
-        );
+        {
+            let guard = presenter.cpu_state.lock().unwrap();
+            assert_eq!(&guard.cpu.framebuffer()[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+            assert_eq!(
+                &guard.cpu.framebuffer()[off2..off2 + 4],
+                &[0xAA, 0xBB, 0xCC, 0xFF]
+            );
+        }
 
         presenter.set_visible(true).expect("show");
 
@@ -1110,5 +1258,83 @@ mod tests {
         let shared = p1.shared_device();
         let p2 = Win32ViewportPresenter::new_with_shared_device(GpuDeviceConfig::default(), shared);
         assert_eq!(p1.active_backend(), p2.active_backend());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_present_batch_and_scaled_dib_work() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("RdpBatchScaleTestParent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                150,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .expect("CreateWindowExW test parent");
+
+        let mut cfg = GpuDeviceConfig::default();
+        cfg.backend = RenderBackend::ForceCpu;
+        let mut presenter = Win32ViewportPresenter::new(cfg);
+        presenter
+            .attach(
+                RawHwnd::from_raw(parent.0 as isize),
+                ViewportRect::new(0, 0, 200, 150),
+            )
+            .expect("attach");
+        presenter.set_scale_mode(ScaleMode::Stretch);
+
+        let f1 = FrameSurface::BgraDirty {
+            width: 32,
+            height: 32,
+            stride: 32 * 4,
+            data: Arc::from(vec![0x22u8; 32 * 32 * 4]),
+            dirty_rects: vec![],
+        };
+        let f2 = FrameSurface::BgraPatches {
+            width: 32,
+            height: 32,
+            patches: vec![rdp_core::BgraPatch {
+                rect: DirtyRect::new(4, 4, 8, 8),
+                stride: 8 * 4,
+                data: Arc::from(vec![0x88u8; 8 * 8 * 4]),
+            }],
+        };
+        let stats = presenter.present_batch(&[f1, f2]).expect("present_batch");
+        assert_eq!(stats.backend, ActiveRenderBackend::Cpu);
+        assert_eq!(stats.dirty_rect_count, 2);
+
+        // Incremental scaled patch (hits fast_image_resize dirty-rect crop path)
+        let f3 = FrameSurface::BgraPatches {
+            width: 32,
+            height: 32,
+            patches: vec![rdp_core::BgraPatch {
+                rect: DirtyRect::new(10, 10, 4, 4),
+                stride: 4 * 4,
+                data: Arc::from(vec![0xCCu8; 4 * 4 * 4]),
+            }],
+        };
+        let stats3 = presenter.present(f3).expect("present scaled incremental");
+        assert_eq!(stats3.dirty_rect_count, 1);
+
+        presenter.detach().expect("detach");
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
     }
 }

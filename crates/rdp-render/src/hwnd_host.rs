@@ -7,8 +7,13 @@ use rdp_core::{
 
 use crate::coords::map_client_to_remote;
 
+#[cfg(windows)]
+pub type PaintCallback = Arc<dyn Fn(windows::Win32::Graphics::Gdi::HDC, windows::Win32::Foundation::RECT) + Send + Sync>;
+
 struct HostState {
     input_callback: Option<InputCallback>,
+    #[cfg(windows)]
+    paint_callback: Option<PaintCallback>,
     viewport_width: u32,
     viewport_height: u32,
     remote_width: u32,
@@ -287,8 +292,16 @@ mod win_impl {
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                if !hdc.is_invalid() {
+                    let cb = get_state_arc(hwnd).and_then(|state| {
+                        state.lock().ok().and_then(|g| g.paint_callback.clone())
+                    });
+                    if let Some(cb) = cb {
+                        cb(ps.hdc, ps.rcPaint);
+                    }
+                }
                 unsafe {
-                    let _ = BeginPaint(hwnd, &mut ps);
                     let _ = EndPaint(hwnd, &ps);
                 }
                 return LRESULT(0);
@@ -515,6 +528,7 @@ mod win_impl {
 
             let state = Arc::new(Mutex::new(HostState {
                 input_callback,
+                paint_callback: None,
                 viewport_width: rect.width,
                 viewport_height: rect.height,
                 remote_width,
@@ -625,6 +639,12 @@ mod win_impl {
         pub fn set_input_callback(&self, callback: Option<InputCallback>) {
             if let Ok(mut guard) = self.state.lock() {
                 guard.input_callback = callback;
+            }
+        }
+
+        pub fn set_paint_callback(&self, callback: Option<PaintCallback>) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.paint_callback = callback;
             }
         }
 
