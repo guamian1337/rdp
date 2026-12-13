@@ -306,7 +306,15 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
         height: u32,
         tex_w: u32,
         tex_h: u32,
-        tex: ID3D11Texture2D,
+        _tex: ID3D11Texture2D,
+        rtv: ID3D11RenderTargetView,
+        srv: ID3D11ShaderResourceView,
+    }
+
+    struct BgraIntermediate {
+        width: u32,
+        height: u32,
+        _tex: ID3D11Texture2D,
         rtv: ID3D11RenderTargetView,
         srv: ID3D11ShaderResourceView,
     }
@@ -364,6 +372,7 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
         gpu_nv12_copy_aux: Option<Nv12CopyTarget>,
         gpu_bgra_copy: Option<TexWithSrv>,
         avc444_target: Option<Avc444Target>,
+        avc444_bgra_target: Option<BgraIntermediate>,
         nv12_srv_cache_tex: usize,
         nv12_srv_cache: HashMap<u32, (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
         last_source: Option<LastPresentedSource>,
@@ -522,6 +531,7 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                 gpu_nv12_copy_aux: None,
                 gpu_bgra_copy: None,
                 avc444_target: None,
+                avc444_bgra_target: None,
                 nv12_srv_cache_tex: 0,
                 nv12_srv_cache: HashMap::new(),
                 last_source: None,
@@ -940,7 +950,7 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
             Ok(())
         }
 
-        pub fn redraw(&self, scale_mode: ScaleMode) -> CoreResult<()> {
+        pub fn redraw(&mut self, scale_mode: ScaleMode) -> CoreResult<()> {
             match self.last_source {
                 Some(LastPresentedSource::BgraUpload) => {
                     if let Some(up) = &self.bgra_upload {
@@ -987,32 +997,8 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     }
                 }
                 Some(LastPresentedSource::GpuAvc444(w, h)) => {
-                    if let Some(target) = &self.avc444_target {
-                        let params = Avc444Params {
-                            avc_out_w: w,
-                            avc_out_h: h,
-                            avc_half_w: 0,
-                            avc_quarter_w: 0,
-                        };
-                        unsafe {
-                            self.context.UpdateSubresource(
-                                &self.cb_avc444,
-                                0,
-                                None,
-                                &params as *const Avc444Params as *const c_void,
-                                0,
-                                0,
-                            );
-                            self.context
-                                .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
-                        }
-                        return self.draw_and_present(
-                            w,
-                            h,
-                            scale_mode,
-                            &self.ps_avc444_display,
-                            &[Some(target.srv.clone())],
-                        );
+                    if self.avc444_target.is_some() {
+                        return self.present_avc444_display(w, h, scale_mode, None);
                     }
                 }
                 None => {}
@@ -1317,27 +1303,11 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
 
                     if desc.Format == DXGI_FORMAT_NV12 {
                         if has_srv_bind {
-                            let tex_key = borrowed.as_raw() as usize;
-                            if self.nv12_srv_cache_tex != tex_key {
-                                self.nv12_srv_cache.clear();
-                                self.nv12_srv_cache_tex = tex_key;
-                            } else if self.nv12_srv_cache.len() >= 64 {
-                                self.nv12_srv_cache.clear();
-                            }
-                            let (y_srv, uv_srv) =
-                                if let Some(cached) = self.nv12_srv_cache.get(subresource_index) {
-                                    (cached.0.clone(), cached.1.clone())
-                                } else {
-                                    let pair = Self::create_nv12_srvs(
-                                        &self.device,
-                                        borrowed,
-                                        desc.ArraySize,
-                                        *subresource_index,
-                                    )?;
-                                    self.nv12_srv_cache
-                                        .insert(*subresource_index, (pair.0.clone(), pair.1.clone()));
-                                    pair
-                                };
+                            let (y_srv, uv_srv) = self.get_or_create_nv12_srvs(
+                                borrowed,
+                                desc.ArraySize,
+                                *subresource_index,
+                            )?;
                             let ps = if desc.ArraySize > 1 {
                                 &self.ps_nv12_array
                             } else {
@@ -1475,7 +1445,6 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                         *height,
                     )?;
                     let target_rtv = target.rtv.clone();
-                    let target_srv = target.srv.clone();
                     let tex_w = target.tex_w;
                     let tex_h = target.tex_h;
                     let viewport = D3D11_VIEWPORT {
@@ -1488,20 +1457,20 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     };
 
                     if let Some((handle, subresource_index, _, _, rects)) = main {
-                        let raw_ptr = handle.as_ptr() as *mut ID3D11Texture2D;
-                        let borrowed: &ID3D11Texture2D = unsafe {
-                            std::mem::transmute::<
-                                &*mut ID3D11Texture2D,
-                                &ID3D11Texture2D,
-                            >(&raw_ptr)
-                        };
+                        let raw_ptr = handle.as_ptr();
+                        let borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw_ptr) }
+                            .ok_or_else(|| {
+                                CoreError::InvalidArgument(
+                                    "Null ID3D11Texture2D pointer in FrameSurface::D3d11Avc444(main)"
+                                        .to_string(),
+                                )
+                            })?;
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { borrowed.GetDesc(&mut desc) };
                         let has_srv_bind =
                             (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
                         let (y_srv, uv_srv, is_array) = if has_srv_bind {
-                            let (y, uv) = Self::create_nv12_srvs(
-                                &self.device,
+                            let (y, uv) = self.get_or_create_nv12_srvs(
                                 borrowed,
                                 desc.ArraySize,
                                 *subresource_index,
@@ -1559,20 +1528,20 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     }
 
                     if let Some((handle, subresource_index, aux_w, _, rects)) = aux {
-                        let raw_ptr = handle.as_ptr() as *mut ID3D11Texture2D;
-                        let borrowed: &ID3D11Texture2D = unsafe {
-                            std::mem::transmute::<
-                                &*mut ID3D11Texture2D,
-                                &ID3D11Texture2D,
-                            >(&raw_ptr)
-                        };
+                        let raw_ptr = handle.as_ptr();
+                        let borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw_ptr) }
+                            .ok_or_else(|| {
+                                CoreError::InvalidArgument(
+                                    "Null ID3D11Texture2D pointer in FrameSurface::D3d11Avc444(aux)"
+                                        .to_string(),
+                                )
+                            })?;
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { borrowed.GetDesc(&mut desc) };
                         let has_srv_bind =
                             (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
                         let (y_srv, uv_srv, is_array) = if has_srv_bind {
-                            let (y, uv) = Self::create_nv12_srvs(
-                                &self.device,
+                            let (y, uv) = self.get_or_create_nv12_srvs(
                                 borrowed,
                                 desc.ArraySize,
                                 *subresource_index,
@@ -1654,25 +1623,6 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                         self.context.RSSetState(None);
                     }
 
-                    let disp_params = Avc444Params {
-                        avc_out_w: *width,
-                        avc_out_h: *height,
-                        avc_half_w: 0,
-                        avc_quarter_w: 0,
-                    };
-                    unsafe {
-                        self.context.UpdateSubresource(
-                            &self.cb_avc444,
-                            0,
-                            None,
-                            &disp_params as *const Avc444Params as *const c_void,
-                            0,
-                            0,
-                        );
-                        self.context
-                            .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
-                    }
-
                     let mut all_dirty: Vec<DirtyRect> = Vec::new();
                     if let Some((_, _, _, _, rects)) = main {
                         all_dirty.extend_from_slice(rects);
@@ -1682,14 +1632,7 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     }
 
                     self.last_source = Some(LastPresentedSource::GpuAvc444(*width, *height));
-                    self.draw_and_present_with_dirty(
-                        *width,
-                        *height,
-                        scale_mode,
-                        &self.ps_avc444_display,
-                        &[Some(target_srv)],
-                        Some(&all_dirty),
-                    )?;
+                    self.present_avc444_display(*width, *height, scale_mode, Some(&all_dirty))?;
                     Ok(all_dirty.len().max(1))
                 }
             }
@@ -1923,12 +1866,215 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     height,
                     tex_w,
                     tex_h,
-                    tex: tex.unwrap(),
+                    _tex: tex.unwrap(),
                     rtv: rtv.unwrap(),
                     srv: srv.unwrap(),
                 });
             }
             Ok(slot.as_ref().unwrap())
+        }
+
+        fn get_or_create_nv12_srvs(
+            &mut self,
+            borrowed: &ID3D11Texture2D,
+            array_size: u32,
+            subresource_index: u32,
+        ) -> CoreResult<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+            let tex_key = borrowed.as_raw() as usize;
+            if self.nv12_srv_cache_tex != tex_key {
+                self.nv12_srv_cache.clear();
+                self.nv12_srv_cache_tex = tex_key;
+            } else if self.nv12_srv_cache.len() >= 64 {
+                self.nv12_srv_cache.clear();
+            }
+            if let Some(cached) = self.nv12_srv_cache.get(&subresource_index) {
+                return Ok((cached.0.clone(), cached.1.clone()));
+            }
+            let pair = Self::create_nv12_srvs(&self.device, borrowed, array_size, subresource_index)?;
+            self.nv12_srv_cache
+                .insert(subresource_index, (pair.0.clone(), pair.1.clone()));
+            Ok(pair)
+        }
+
+        fn ensure_avc444_bgra_target<'a>(
+            device: &ID3D11Device,
+            slot: &'a mut Option<BgraIntermediate>,
+            width: u32,
+            height: u32,
+        ) -> CoreResult<(&'a BgraIntermediate, bool)> {
+            let needs_new = slot
+                .as_ref()
+                .map(|t| t.width != width || t.height != height)
+                .unwrap_or(true);
+            if needs_new {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut tex = None;
+                let mut rtv = None;
+                let mut srv = None;
+                unsafe {
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .map_err(|e| {
+                            CoreError::RenderBackend(format!("CreateTexture2D(avc444_bgra): {e}"))
+                        })?;
+                    let t = tex.as_ref().unwrap();
+                    device
+                        .CreateRenderTargetView(t, None, Some(&mut rtv))
+                        .map_err(|e| {
+                            CoreError::RenderBackend(format!("CreateRTV(avc444_bgra): {e}"))
+                        })?;
+                    device
+                        .CreateShaderResourceView(t, None, Some(&mut srv))
+                        .map_err(|e| {
+                            CoreError::RenderBackend(format!("CreateSRV(avc444_bgra): {e}"))
+                        })?;
+                }
+                *slot = Some(BgraIntermediate {
+                    width,
+                    height,
+                    _tex: tex.unwrap(),
+                    rtv: rtv.unwrap(),
+                    srv: srv.unwrap(),
+                });
+            }
+            Ok((slot.as_ref().unwrap(), needs_new))
+        }
+
+        fn present_avc444_display(
+            &mut self,
+            src_w: u32,
+            src_h: u32,
+            scale_mode: ScaleMode,
+            dirty_rects: Option<&[DirtyRect]>,
+        ) -> CoreResult<()> {
+            let target_srv = self
+                .avc444_target
+                .as_ref()
+                .ok_or_else(|| {
+                    CoreError::RenderBackend("avc444_target is not initialized".to_string())
+                })?
+                .srv
+                .clone();
+
+            let disp_params = Avc444Params {
+                avc_out_w: src_w,
+                avc_out_h: src_h,
+                avc_half_w: 0,
+                avc_quarter_w: 0,
+            };
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.cb_avc444,
+                    0,
+                    None,
+                    &disp_params as *const Avc444Params as *const c_void,
+                    0,
+                    0,
+                );
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
+            }
+
+            let (vp_w, vp_h) = self.swapchain_size;
+            let dst = compute_dest_rect(vp_w, vp_h, src_w, src_h, scale_mode);
+            if dst.width == src_w && dst.height == src_h {
+                return self.draw_and_present_with_dirty(
+                    src_w,
+                    src_h,
+                    scale_mode,
+                    &self.ps_avc444_display,
+                    &[Some(target_srv)],
+                    dirty_rects,
+                );
+            }
+
+            let (bgra_rtv, bgra_srv, newly_created) = {
+                let (bgra, newly_created) = Self::ensure_avc444_bgra_target(
+                    &self.device,
+                    &mut self.avc444_bgra_target,
+                    src_w,
+                    src_h,
+                )?;
+                (bgra.rtv.clone(), bgra.srv.clone(), newly_created)
+            };
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: src_w as f32,
+                Height: src_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let scissors: Vec<RECT> = if !newly_created {
+                dirty_rects
+                    .filter(|r| !r.is_empty())
+                    .map(|rects| {
+                        rects
+                            .iter()
+                            .filter_map(|r| {
+                                let c = r.clamp(src_w, src_h);
+                                (!c.is_empty()).then_some(RECT {
+                                    left: c.x as i32,
+                                    top: c.y as i32,
+                                    right: (c.x + c.width) as i32,
+                                    bottom: (c.y + c.height) as i32,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(bgra_rtv)]), None);
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.IASetInputLayout(None);
+                self.context.VSSetShader(&self.vs, None);
+                self.context.PSSetShader(&self.ps_avc444_display, None);
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(target_srv)]));
+                if scissors.is_empty() {
+                    self.context.RSSetState(None);
+                    self.context.Draw(3, 0);
+                } else {
+                    self.context.RSSetState(&self.rasterizer_scissor);
+                    for sc in &scissors {
+                        self.context.RSSetScissorRects(Some(&[*sc]));
+                        self.context.Draw(3, 0);
+                    }
+                    self.context.RSSetState(None);
+                }
+                let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                self.context.PSSetShaderResources(0, Some(&nulls));
+            }
+
+            self.draw_and_present_with_dirty(
+                src_w,
+                src_h,
+                scale_mode,
+                &self.ps_bgra,
+                &[Some(bgra_srv)],
+                dirty_rects,
+            )
         }
     }
 

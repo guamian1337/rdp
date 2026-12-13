@@ -1975,44 +1975,64 @@ impl GraphicsPipelineClient {
             .get(&surface_id)
             .is_some_and(|s| s.is_mapped && s.output_origin_x == 0 && s.output_origin_y == 0);
         if is_mapped_origin && out_w > 0 && out_h > 0 && self.handler.wants_gpu_avc444() {
+            enum GpuDecodeAttempt {
+                NotSupported,
+                FedIncomplete,
+                Ready(Option<GpuTextureFrame>, Option<GpuTextureFrame>),
+            }
+
             let gpu_res = self.surface_h264_decoder(surface_id).and_then(|decoder| {
                 let decoder = decoder.ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
-                let main_gpu = match main {
+                let mut fed_gpu = false;
+                let main_frame = match main {
                     Some(data) => match decoder.decode_gpu(data) {
-                        Some(Ok(frame)) => Some(Ok(frame)),
-                        Some(Err(e)) => Some(Err(e)),
-                        None => return Ok(None),
+                        Some(Ok(frame)) => {
+                            fed_gpu = true;
+                            Some(frame)
+                        }
+                        Some(Err(e)) => return Err(pdu_other_err!("H.264 decode", source: e)),
+                        None => return Ok(GpuDecodeAttempt::NotSupported),
                     },
                     None => None,
                 };
-                let aux_gpu = match auxiliary {
+                let aux_frame = match auxiliary {
                     Some(data) => match decoder.decode_gpu(data) {
-                        Some(Ok(frame)) => Some(Ok(frame)),
-                        Some(Err(e)) => Some(Err(e)),
-                        None => return Ok(None),
+                        Some(Ok(frame)) => {
+                            fed_gpu = true;
+                            Some(frame)
+                        }
+                        Some(Err(e)) => return Err(pdu_other_err!("H.264 decode", source: e)),
+                        None => {
+                            return Ok(if fed_gpu {
+                                GpuDecodeAttempt::FedIncomplete
+                            } else {
+                                GpuDecodeAttempt::NotSupported
+                            });
+                        }
                     },
                     None => None,
                 };
-                let main_frame = main_gpu.transpose().map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-                let aux_frame = aux_gpu.transpose().map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-                Ok(Some((main_frame, aux_frame)))
+                Ok(GpuDecodeAttempt::Ready(main_frame, aux_frame))
             })?;
 
-            if let Some((main_frame, aux_frame)) = gpu_res {
-                let layout = if views.codec_id == Codec1Type::Avc444 {
-                    Avc444Layout::V1
-                } else {
-                    Avc444Layout::V2
-                };
-                let update = GpuAvc444Update {
-                    surface_id,
-                    output_w: u32::from(out_w),
-                    output_h: u32::from(out_h),
-                    layout,
-                    main: main_frame.map(|f| (f, views.main.clone().unwrap_or_default())),
-                    aux: aux_frame.map(|f| (f, views.auxiliary.clone().unwrap_or_default())),
-                };
-                if self.handler.on_gpu_avc444(update) {
+            match gpu_res {
+                GpuDecodeAttempt::NotSupported => {}
+                GpuDecodeAttempt::FedIncomplete => return Ok(()),
+                GpuDecodeAttempt::Ready(main_frame, aux_frame) => {
+                    let layout = if views.codec_id == Codec1Type::Avc444 {
+                        Avc444Layout::V1
+                    } else {
+                        Avc444Layout::V2
+                    };
+                    let update = GpuAvc444Update {
+                        surface_id,
+                        output_w: u32::from(out_w),
+                        output_h: u32::from(out_h),
+                        layout,
+                        main: main_frame.map(|f| (f, views.main.clone().unwrap_or_default())),
+                        aux: aux_frame.map(|f| (f, views.auxiliary.clone().unwrap_or_default())),
+                    };
+                    let _ = self.handler.on_gpu_avc444(update);
                     return Ok(());
                 }
             }

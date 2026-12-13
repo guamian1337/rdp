@@ -398,7 +398,7 @@ impl Win32ViewportPresenter {
     }
 
     fn redraw_d3d11(&mut self) {
-        let res = match &self.d3d11 {
+        let res = match &mut self.d3d11 {
             Some(d3d11) => d3d11.redraw(self.scale_mode),
             None => return,
         };
