@@ -1,6 +1,6 @@
 //! Async IronRDP session lifecycle: TCP -> X.224 -> TLS -> CredSSP/NLA -> ActiveStage (EGFX + DisplayControl + FastPath).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::{
@@ -153,7 +153,7 @@ pub async fn run_client_loop_with_cancel(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut attached_device: Option<D3d11DeviceHandle> = None;
-    let mut attached_dib: Option<Arc<Mutex<SharedDibBuffer>>> = None;
+    let mut attached_dib: Option<Arc<SharedDibBuffer>> = None;
 
     loop {
         let maybe_cmd = tokio::select! {
@@ -225,7 +225,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 async fn run_with_disconnect_abort<F, T>(
     cmd_rx: &mut mpsc::UnboundedReceiver<RdpCommand>,
     attached_device: &mut Option<D3d11DeviceHandle>,
-    attached_dib: &mut Option<Arc<Mutex<SharedDibBuffer>>>,
+    attached_dib: &mut Option<Arc<SharedDibBuffer>>,
     fut: F,
 ) -> CoreResult<Option<T>>
 where
@@ -260,7 +260,7 @@ async fn run_single_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<RdpCommand>,
     event_tx: &crossbeam_channel::Sender<RdpEvent>,
     attached_device: &mut Option<D3d11DeviceHandle>,
-    attached_dib: &mut Option<Arc<Mutex<SharedDibBuffer>>>,
+    attached_dib: &mut Option<Arc<SharedDibBuffer>>,
 ) -> CoreResult<()> {
     validate_config(&config)?;
 

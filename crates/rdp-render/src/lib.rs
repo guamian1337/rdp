@@ -178,8 +178,8 @@ impl Win32ViewportPresenter {
         )
     }
 
-    /// Returns the shared `CreateDIBSection` pixel descriptor for direct CPU AVC444 writes.
-    pub fn shared_dib(&self) -> Arc<Mutex<SharedDibBuffer>> {
+    /// Returns the shared double-DIB descriptor for lock-free CPU AVC444 writes.
+    pub fn shared_dib(&self) -> Arc<SharedDibBuffer> {
         self.cpu_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())

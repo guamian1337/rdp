@@ -2,7 +2,7 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -325,35 +325,20 @@ pub enum FrameSurface {
     },
 }
 
-/// Thread-safe descriptor for a `CreateDIBSection` pixel buffer shared between `CpuPresenter`
-/// (which owns the GDI `HBITMAP`/`HDC` on the render thread) and `ClientEgfxHandler` (which
-/// writes decoded BGRA pixels directly into the DIB without intermediate `patch_buf` copies).
-#[derive(Debug, Default)]
-pub struct SharedDibBuffer {
-    ptr: usize,
-    byte_len: usize,
-    width: u32,
-    height: u32,
-    stride: usize,
+/// Descriptor for one of the two `CreateDIBSection` backing slots in [`SharedDibState`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DibSlotDesc {
+    pub ptr: usize,
+    pub byte_len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
 }
 
-impl SharedDibBuffer {
+impl DibSlotDesc {
     #[inline]
-    pub fn set(&mut self, ptr: *mut u8, byte_len: usize, width: u32, height: u32, stride: usize) {
-        self.ptr = ptr as usize;
-        self.byte_len = byte_len;
-        self.width = width;
-        self.height = height;
-        self.stride = stride;
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.ptr = 0;
-        self.byte_len = 0;
-        self.width = 0;
-        self.height = 0;
-        self.stride = 0;
+    pub const fn is_valid(&self) -> bool {
+        self.ptr != 0 && self.byte_len > 0 && self.width > 0 && self.height > 0 && self.stride > 0
     }
 
     #[inline]
@@ -361,19 +346,125 @@ impl SharedDibBuffer {
         (self.width, self.height)
     }
 
+    /// Returns a shared read-only slice to this slot's pixels.
+    ///
+    /// # Safety
+    /// Caller must ensure no writer is concurrently mutating this slot and the underlying
+    /// `CreateDIBSection` remains alive for `'a`.
     #[inline]
-    pub const fn stride(&self) -> usize {
-        self.stride
+    pub unsafe fn as_slice<'a>(&self) -> Option<&'a [u8]> {
+        if !self.is_valid() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.byte_len) })
+    }
+
+    /// Returns a mutable slice to this slot's pixels.
+    ///
+    /// # Safety
+    /// Caller must ensure exclusive write access to this slot (e.g. `writer_active == true` for
+    /// `back` while `reader_active` only reads `front`) and that the underlying `CreateDIBSection`
+    /// remains alive for `'a`.
+    #[inline]
+    pub unsafe fn as_mut_slice<'a>(&self) -> Option<&'a mut [u8]> {
+        if !self.is_valid() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.byte_len) })
+    }
+}
+
+/// Lock-free-coordinated double-buffered DIB state shared between `CpuPresenter` (render thread)
+/// and `ClientEgfxHandler` (RDP client thread).
+#[derive(Debug, Default)]
+pub struct SharedDibState {
+    pub slots: [DibSlotDesc; 2],
+    pub front_idx: usize,
+    pub generation: u64,
+    pub writer_active: bool,
+    pub reader_active: bool,
+    pub pending_back_dirty: Vec<DirtyRect>,
+    pub prev_front_dirty: Vec<DirtyRect>,
+}
+
+impl SharedDibState {
+    #[inline]
+    pub const fn back_idx(&self) -> usize {
+        1 - (self.front_idx & 1)
     }
 
     #[inline]
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
-        if self.ptr == 0 || self.byte_len == 0 {
-            return None;
+    pub fn set_slots(&mut self, slot0: DibSlotDesc, slot1: DibSlotDesc) {
+        self.slots = [slot0, slot1];
+        self.front_idx = 0;
+        self.pending_back_dirty.clear();
+        self.prev_front_dirty.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.slots = [DibSlotDesc::default(); 2];
+        self.pending_back_dirty.clear();
+        self.prev_front_dirty.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Shared double-DIB synchronization primitive (`Arc<(Mutex<SharedDibState>, Condvar)>`).
+pub type SharedDibBuffer = (Mutex<SharedDibState>, Condvar);
+
+/// Subtracts all rectangles in `covered` from each rectangle in `prev`, returning the remaining
+/// non-overlapping uncovered sub-rectangles.
+pub fn subtract_dirty_rects(prev: &[DirtyRect], covered: &[DirtyRect]) -> Vec<DirtyRect> {
+    let mut current: Vec<DirtyRect> = prev.iter().copied().filter(|r| !r.is_empty()).collect();
+    if current.is_empty() || covered.is_empty() {
+        return current;
+    }
+    let mut next = Vec::with_capacity(current.len());
+    for c in covered {
+        if c.is_empty() {
+            continue;
         }
-        // SAFETY: `CpuPresenter` updates/clears this descriptor under the same `Mutex` before
-        // destroying or reallocating the underlying `CreateDIBSection` bitmap.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.byte_len) })
+        next.clear();
+        for &r in &current {
+            subtract_single_rect(r, *c, &mut next);
+        }
+        std::mem::swap(&mut current, &mut next);
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
+}
+
+#[inline]
+fn subtract_single_rect(r: DirtyRect, c: DirtyRect, out: &mut Vec<DirtyRect>) {
+    let r_right = r.x.saturating_add(r.width);
+    let r_bottom = r.y.saturating_add(r.height);
+    let c_right = c.x.saturating_add(c.width);
+    let c_bottom = c.y.saturating_add(c.height);
+
+    let ix0 = r.x.max(c.x);
+    let iy0 = r.y.max(c.y);
+    let ix1 = r_right.min(c_right);
+    let iy1 = r_bottom.min(c_bottom);
+
+    if ix0 >= ix1 || iy0 >= iy1 {
+        out.push(r);
+        return;
+    }
+    if iy0 > r.y {
+        out.push(DirtyRect::new(r.x, r.y, r.width, iy0 - r.y));
+    }
+    if r_bottom > iy1 {
+        out.push(DirtyRect::new(r.x, iy1, r.width, r_bottom - iy1));
+    }
+    if ix0 > r.x {
+        out.push(DirtyRect::new(r.x, iy0, ix0 - r.x, iy1 - iy0));
+    }
+    if r_right > ix1 {
+        out.push(DirtyRect::new(ix1, iy0, r_right - ix1, iy1 - iy0));
     }
 }
 
@@ -398,6 +489,41 @@ impl FrameSurface {
             }
             Self::Nv12 { .. } => FrameSurfaceKind::Nv12,
             Self::D3d11Texture { .. } | Self::D3d11Avc444 { .. } => FrameSurfaceKind::D3d11Texture,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtract_dirty_rects_handles_full_none_and_partial_overlap() {
+        // Completely covered -> empty
+        let prev = [DirtyRect::new(10, 10, 40, 40)];
+        let covered = [DirtyRect::new(0, 0, 100, 100)];
+        assert!(subtract_dirty_rects(&prev, &covered).is_empty());
+
+        // No overlap -> kept unchanged
+        let disjoint = [DirtyRect::new(60, 60, 20, 20)];
+        assert_eq!(subtract_dirty_rects(&prev, &disjoint), prev);
+
+        // Partial center-right overlap -> split into non-overlapping strips with exact area
+        let partial = [DirtyRect::new(20, 20, 40, 20)];
+        let out = subtract_dirty_rects(&prev, &partial);
+        assert!(!out.is_empty());
+        let orig_area: u64 = prev.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+        let out_area: u64 = out.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+        // Overlap is (20..50, 20..40) = 30 * 20 = 600
+        assert_eq!(orig_area - 600, out_area);
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let a = out[i];
+                let b = out[j];
+                let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+                let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+                assert!(!(overlap_x && overlap_y), "sub-rects must not overlap");
+            }
         }
     }
 }

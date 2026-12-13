@@ -1,6 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use rdp_core::{CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode, SharedDibBuffer};
+use rdp_core::{
+    CoreError, CoreResult, DibSlotDesc, DirtyRect, FrameSurface, ScaleMode, SharedDibBuffer,
+    SharedDibState,
+};
 use tracing::warn;
 
 use crate::coords::compute_dest_rect;
@@ -140,7 +143,9 @@ pub struct CpuPresenter {
     fb_width: u32,
     fb_height: u32,
     #[cfg(windows)]
-    dib: Option<DibBacking>,
+    dibs: [Option<DibBacking>; 2],
+    #[cfg(windows)]
+    front_idx: usize,
     #[cfg(windows)]
     scaled_dib: Option<DibBacking>,
     #[cfg(windows)]
@@ -153,16 +158,14 @@ pub struct CpuPresenter {
     scale_scratch: Vec<u8>,
     #[cfg(not(windows))]
     framebuffer: Vec<u8>,
-    shared_dib: Arc<Mutex<SharedDibBuffer>>,
+    shared_dib: Arc<SharedDibBuffer>,
     last_dirty_rects: Vec<DirtyRect>,
     last_fb_resized: bool,
 }
 
 impl Drop for CpuPresenter {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.shared_dib.lock() {
-            guard.clear();
-        }
+        self.invalidate_shared_dib();
     }
 }
 
@@ -178,7 +181,9 @@ impl CpuPresenter {
             fb_width: 0,
             fb_height: 0,
             #[cfg(windows)]
-            dib: None,
+            dibs: [None, None],
+            #[cfg(windows)]
+            front_idx: 0,
             #[cfg(windows)]
             scaled_dib: None,
             #[cfg(windows)]
@@ -191,22 +196,42 @@ impl CpuPresenter {
             scale_scratch: Vec::new(),
             #[cfg(not(windows))]
             framebuffer: Vec::new(),
-            shared_dib: Arc::new(Mutex::new(SharedDibBuffer::default())),
+            shared_dib: Arc::new((Mutex::new(SharedDibState::default()), Condvar::new())),
             last_dirty_rects: Vec::new(),
             last_fb_resized: false,
         }
     }
 
-    /// Returns a handle to the shared `CreateDIBSection` pixel descriptor for direct
-    /// zero-copy writes from `rdp-client` when CPU presentation is active.
-    pub fn shared_dib(&self) -> Arc<Mutex<SharedDibBuffer>> {
+    #[cfg(windows)]
+    #[inline]
+    fn front_dib(&self) -> Option<&DibBacking> {
+        self.dibs[self.front_idx & 1].as_ref()
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    fn front_dib_mut(&mut self) -> Option<&mut DibBacking> {
+        self.dibs[self.front_idx & 1].as_mut()
+    }
+
+    /// Returns a handle to the shared double-DIB descriptor for lock-free zero-copy writes
+    /// from `rdp-client` when CPU presentation is active.
+    pub fn shared_dib(&self) -> Arc<SharedDibBuffer> {
         Arc::clone(&self.shared_dib)
     }
 
-    /// Invalidates the shared DIB descriptor (e.g. when switching away from CPU presentation).
+    /// Invalidates the shared double-DIB descriptor and waits for any in-flight writer/reader
+    /// to finish before returning (safe to call before destroying or reallocating DIBs).
     pub fn invalidate_shared_dib(&self) {
-        if let Ok(mut guard) = self.shared_dib.lock() {
-            guard.clear();
+        let (lock, cvar) = &*self.shared_dib;
+        if let Ok(mut state) = lock.lock() {
+            state.clear();
+            while state.writer_active || state.reader_active {
+                let Ok(next) = cvar.wait(state) else {
+                    break;
+                };
+                state = next;
+            }
         }
     }
 
@@ -221,7 +246,8 @@ impl CpuPresenter {
             })?;
 
         #[cfg(windows)]
-        let already_sized = self.fb_width == width && self.fb_height == height && self.dib.is_some();
+        let already_sized =
+            self.fb_width == width && self.fb_height == height && self.front_dib().is_some();
         #[cfg(not(windows))]
         let already_sized =
             self.fb_width == width && self.fb_height == height && self.framebuffer.len() == len;
@@ -232,21 +258,31 @@ impl CpuPresenter {
 
         #[cfg(windows)]
         {
-            if let Ok(mut guard) = self.shared_dib.lock() {
-                guard.clear();
+            self.invalidate_shared_dib();
+            self.dibs = [None, None];
+            self.front_idx = 0;
+            let dib0 = DibBacking::create(width, height)?;
+            let dib1 = DibBacking::create(width, height)?;
+            let stride = (width as usize) * 4;
+            let slot0 = DibSlotDesc {
+                ptr: dib0.bits as usize,
+                byte_len: dib0.len,
+                width,
+                height,
+                stride,
+            };
+            let slot1 = DibSlotDesc {
+                ptr: dib1.bits as usize,
+                byte_len: dib1.len,
+                width,
+                height,
+                stride,
+            };
+            let (lock, _) = &*self.shared_dib;
+            if let Ok(mut state) = lock.lock() {
+                state.set_slots(slot0, slot1);
             }
-            self.dib = None;
-            let new_dib = DibBacking::create(width, height)?;
-            if let Ok(mut guard) = self.shared_dib.lock() {
-                guard.set(
-                    new_dib.bits,
-                    new_dib.len,
-                    width,
-                    height,
-                    (width as usize) * 4,
-                );
-            }
-            self.dib = Some(new_dib);
+            self.dibs = [Some(dib0), Some(dib1)];
         }
 
         #[cfg(not(windows))]
@@ -276,11 +312,24 @@ impl CpuPresenter {
     fn framebuffer_mut(&mut self) -> &mut [u8] {
         #[cfg(windows)]
         {
-            self.dib.as_mut().map(|d| d.as_mut_slice()).unwrap_or(&mut [])
+            self.front_dib_mut().map(|d| d.as_mut_slice()).unwrap_or(&mut [])
         }
         #[cfg(not(windows))]
         {
             &mut self.framebuffer
+        }
+    }
+
+    fn record_front_fallback_dirty(&self, rects: &[DirtyRect]) {
+        if rects.is_empty() {
+            return;
+        }
+        let (lock, _) = &*self.shared_dib;
+        if let Ok(mut state) = lock.lock()
+            && state.slots[0].is_valid()
+            && state.slots[1].is_valid()
+        {
+            state.prev_front_dirty.extend_from_slice(rects);
         }
     }
 
@@ -339,6 +388,7 @@ impl CpuPresenter {
                 }
 
                 let count = rects.len();
+                self.record_front_fallback_dirty(&rects);
                 self.last_dirty_rects = rects;
                 Ok(count)
             }
@@ -418,8 +468,11 @@ impl CpuPresenter {
                 if count == 0 {
                     self.last_dirty_rects.clear();
                 } else if resized {
-                    self.last_dirty_rects = vec![DirtyRect::full(*width, *height)];
+                    let full = vec![DirtyRect::full(*width, *height)];
+                    self.record_front_fallback_dirty(&full);
+                    self.last_dirty_rects = full;
                 } else {
+                    self.record_front_fallback_dirty(&updated);
                     self.last_dirty_rects = updated;
                 }
                 Ok(count)
@@ -438,7 +491,9 @@ impl CpuPresenter {
                 nv12_to_bgra_slice(
                     *width, *height, *y_stride, *uv_stride, y_plane, uv_plane, fb,
                 )?;
-                self.last_dirty_rects = vec![DirtyRect::full(*width, *height)];
+                let full = vec![DirtyRect::full(*width, *height)];
+                self.record_front_fallback_dirty(&full);
+                self.last_dirty_rects = full;
                 Ok(1)
             }
 
@@ -456,15 +511,38 @@ impl CpuPresenter {
                     return Ok(0);
                 }
                 #[cfg(windows)]
-                if self.dib.is_none() {
+                if self.front_dib().is_none() {
                     self.last_dirty_rects.clear();
                     return Ok(0);
                 }
-                let rects: Vec<DirtyRect> = if dirty_rects.is_empty() {
+                let (lock, cvar) = &*self.shared_dib;
+                let swapped_dirty: Vec<DirtyRect> = if let Ok(mut state) = lock.lock() {
+                    while state.writer_active {
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if !state.pending_back_dirty.is_empty() {
+                        state.front_idx = state.back_idx();
+                        self.front_idx = state.front_idx;
+                        let pending = std::mem::take(&mut state.pending_back_dirty);
+                        state.prev_front_dirty.extend_from_slice(&pending);
+                        pending
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let source_rects = if !swapped_dirty.is_empty() {
+                    swapped_dirty
+                } else {
+                    dirty_rects.clone()
+                };
+                let rects: Vec<DirtyRect> = if source_rects.is_empty() {
                     vec![DirtyRect::full(*width, *height)]
                 } else {
-                    dirty_rects
-                        .iter()
+                    source_rects
+                        .into_iter()
                         .map(|r| r.clamp(*width, *height))
                         .filter(|r| !r.is_empty())
                         .collect()
@@ -519,7 +597,7 @@ impl CpuPresenter {
     pub fn framebuffer(&self) -> &[u8] {
         #[cfg(windows)]
         {
-            self.dib.as_ref().map(|d| d.as_slice()).unwrap_or(&[])
+            self.front_dib().map(|d| d.as_slice()).unwrap_or(&[])
         }
         #[cfg(not(windows))]
         {
@@ -666,7 +744,7 @@ impl CpuPresenter {
         use fast_image_resize::images::{Image, ImageRef};
         use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions};
 
-        let Some(src_dib) = &self.dib else {
+        let Some(src_dib) = self.dibs[self.front_idx & 1].as_ref() else {
             return Ok(());
         };
         let src_img = ImageRef::new(self.fb_width, self.fb_height, src_dib.as_slice(), PixelType::U8x4)
@@ -731,7 +809,7 @@ impl CpuPresenter {
     ) -> CoreResult<()> {
         use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
 
-        if self.fb_width == 0 || self.fb_height == 0 || self.dib.is_none() {
+        if self.fb_width == 0 || self.fb_height == 0 || self.front_dib().is_none() {
             return Ok(());
         }
 
@@ -744,7 +822,7 @@ impl CpuPresenter {
             self.scaled_dib = None;
             self.scaled_width = 0;
             self.scaled_height = 0;
-            let Some(dib) = &self.dib else {
+            let Some(dib) = self.front_dib() else {
                 return Ok(());
             };
             if full_redraw || self.last_fb_resized {
@@ -875,7 +953,7 @@ impl CpuPresenter {
         if vp_w == 0 || vp_h == 0 {
             return;
         }
-        if self.fb_width == 0 || self.fb_height == 0 || self.dib.is_none() {
+        if self.fb_width == 0 || self.fb_height == 0 || self.front_dib().is_none() {
             let rw = (rc_paint.right - rc_paint.left).max(0);
             let rh = (rc_paint.bottom - rc_paint.top).max(0);
             if rw > 0 && rh > 0 {
@@ -903,7 +981,7 @@ impl CpuPresenter {
         let src_y = iy0 - dst.y;
 
         if dst.width == self.fb_width && dst.height == self.fb_height {
-            if let Some(dib) = &self.dib {
+            if let Some(dib) = self.front_dib() {
                 unsafe {
                     let _ = BitBlt(
                         hdc,
@@ -971,7 +1049,7 @@ impl CpuPresenter {
         if vp_w == 0 || vp_h == 0 {
             return Ok(());
         }
-        if self.fb_width == 0 || self.fb_height == 0 || self.dib.is_none() {
+        if self.fb_width == 0 || self.fb_height == 0 || self.front_dib().is_none() {
             return self.clear_hwnd(hwnd, vp_w, vp_h);
         }
 
@@ -1014,7 +1092,7 @@ impl CpuPresenter {
         use windows::Win32::Graphics::Gdi::{GdiFlush, GetDC, ReleaseDC};
 
         let dirty_count = self.update_framebuffer_batch(surfaces)?;
-        if dirty_count == 0 || vp_w == 0 || vp_h == 0 || self.dib.is_none() {
+        if dirty_count == 0 || vp_w == 0 || vp_h == 0 || self.front_dib().is_none() {
             return Ok(dirty_count);
         }
 
@@ -1025,7 +1103,20 @@ impl CpuPresenter {
             ));
         }
 
+        {
+            let (lock, _) = &*self.shared_dib;
+            if let Ok(mut state) = lock.lock() {
+                state.reader_active = true;
+            }
+        }
         let res = self.blit_rects_to_hdc(hdc, vp_w, vp_h, scale_mode, false);
+        {
+            let (lock, cvar) = &*self.shared_dib;
+            if let Ok(mut state) = lock.lock() {
+                state.reader_active = false;
+                cvar.notify_all();
+            }
+        }
         unsafe {
             let _ = ReleaseDC(Some(hwnd), hdc);
             let _ = GdiFlush();
@@ -1135,9 +1226,11 @@ mod tests {
     }
 
     #[test]
-    fn shared_dib_and_dib_dirty_update_records_dirty_rects_without_copy() {
+    fn double_dib_swap_catchup_and_fallback_sync_work() {
         let mut presenter = CpuPresenter::new();
         let shared = presenter.shared_dib();
+
+        // Fallback frame writes to current front (slot 0) and records prev_front_dirty.
         let init = FrameSurface::BgraDirty {
             width: 32,
             height: 16,
@@ -1147,21 +1240,43 @@ mod tests {
         };
         assert_eq!(presenter.update_framebuffer(&init).unwrap(), 1);
         {
-            let mut guard = shared.lock().unwrap();
-            assert_eq!(guard.dimensions(), (32, 16));
-            assert_eq!(guard.stride(), 32 * 4);
-            let slice = guard.as_mut_slice().unwrap();
-            slice[0..4].copy_from_slice(&[0x22, 0x33, 0x44, 0xFF]);
+            let (lock, _) = &*shared;
+            let state = lock.lock().unwrap();
+            assert_eq!(state.front_idx, 0);
+            assert_eq!(state.slots[0].dimensions(), (32, 16));
+            assert_eq!(state.slots[1].dimensions(), (32, 16));
+            assert_eq!(state.prev_front_dirty, vec![DirtyRect::full(32, 16)]);
         }
+
+        // Simulate writer writing directly to back (slot 1) and publishing pending_back_dirty.
+        {
+            let (lock, _) = &*shared;
+            let mut state = lock.lock().unwrap();
+            let back_idx = state.back_idx();
+            assert_eq!(back_idx, 1);
+            let back_slice = unsafe { state.slots[back_idx].as_mut_slice().unwrap() };
+            back_slice[0..4].copy_from_slice(&[0x22, 0x33, 0x44, 0xFF]);
+            state.pending_back_dirty.push(DirtyRect::new(0, 0, 1, 1));
+        }
+
         let dirty = FrameSurface::DibDirty {
             width: 32,
             height: 16,
             dirty_rects: vec![DirtyRect::new(0, 0, 1, 1)],
         };
         assert_eq!(presenter.update_framebuffer(&dirty).unwrap(), 1);
+        // Front swapped to slot 1 and pixel is visible on framebuffer().
         assert_eq!(&presenter.framebuffer()[0..4], &[0x22, 0x33, 0x44, 0xFF]);
+        {
+            let (lock, _) = &*shared;
+            let state = lock.lock().unwrap();
+            assert_eq!(state.front_idx, 1);
+            assert!(state.pending_back_dirty.is_empty());
+            assert!(state.prev_front_dirty.contains(&DirtyRect::new(0, 0, 1, 1)));
+        }
 
         presenter.invalidate_shared_dib();
-        assert_eq!(shared.lock().unwrap().dimensions(), (0, 0));
+        let (lock, _) = &*shared;
+        assert_eq!(lock.lock().unwrap().slots[0].dimensions(), (0, 0));
     }
 }

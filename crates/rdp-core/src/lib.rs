@@ -25,8 +25,8 @@ pub use session::{
     PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig, SessionMetrics, SessionState,
 };
 pub use surface::{
-    Avc444LayoutKind, BgraPatch, D3d11TextureHandle, DirtyRect, FrameBytes, FrameSurface,
-    FrameSurfaceKind, SharedDibBuffer,
+    Avc444LayoutKind, BgraPatch, D3d11TextureHandle, DibSlotDesc, DirtyRect, FrameBytes,
+    FrameSurface, FrameSurfaceKind, SharedDibBuffer, SharedDibState, subtract_dirty_rects,
 };
 
 #[cfg(test)]

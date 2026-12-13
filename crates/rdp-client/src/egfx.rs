@@ -1,6 +1,6 @@
 //! MS-RDPEGFX (Graphics Pipeline Extension) handler and dirty-rect helpers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
@@ -13,7 +13,7 @@ use ironrdp_egfx::pdu::{
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use rdp_core::{
     Avc444LayoutKind, BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes,
-    FrameSurface, RdpEvent, SharedDibBuffer,
+    FrameSurface, RdpEvent, SharedDibBuffer, subtract_dirty_rects,
 };
 use tracing::{debug, info, warn};
 
@@ -190,7 +190,7 @@ pub struct ClientEgfxHandler {
     patch_tx: crossbeam_channel::Sender<Vec<u8>>,
     patch_rx: crossbeam_channel::Receiver<Vec<u8>>,
     avc420_only: bool,
-    shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
+    shared_dib: Option<Arc<SharedDibBuffer>>,
 }
 
 impl ClientEgfxHandler {
@@ -217,7 +217,7 @@ impl ClientEgfxHandler {
         state: Arc<EgfxState>,
         event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
         avc420_only: bool,
-        shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
+        shared_dib: Option<Arc<SharedDibBuffer>>,
     ) -> Self {
         let (patch_tx, patch_rx) = crossbeam_channel::bounded(8);
         Self {
@@ -453,33 +453,95 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
         if rects.is_empty() || output_w == 0 || output_h == 0 {
             return false;
         }
-        let mut dirty_rects = Vec::with_capacity(rects.len());
-        {
-            let Ok(mut dib) = shared_dib.lock() else {
-                return false;
-            };
-            if dib.dimensions() != (output_w, output_h) {
-                return false;
-            }
-            let stride = dib.stride();
-            let row_bytes = (output_w as usize).saturating_mul(4);
-            if stride < row_bytes {
-                return false;
-            }
-            let Some(dst) = dib.as_mut_slice() else {
-                return false;
-            };
-            for rect in rects {
+
+        let curr_dirty_rects: Vec<DirtyRect> = rects
+            .iter()
+            .filter_map(|rect| {
                 let x = u32::from(rect.left);
                 let y = u32::from(rect.top);
                 let w = u32::from(rect.right.saturating_sub(rect.left));
                 let h = u32::from(rect.bottom.saturating_sub(rect.top));
-                let dirty = DirtyRect::new(x, y, w, h).clamp(output_w, output_h);
-                if dirty.is_empty() {
+                let d = DirtyRect::new(x, y, w, h).clamp(output_w, output_h);
+                (!d.is_empty()).then_some(d)
+            })
+            .collect();
+        if curr_dirty_rects.is_empty() {
+            return true;
+        }
+
+        let (lock, cvar) = &**shared_dib;
+        let (back_slot, front_slot, generation, taken_prev_dirty, pending_back) = {
+            let Ok(mut state) = lock.lock() else {
+                return false;
+            };
+            while state.writer_active {
+                let Ok(next) = cvar.wait(state) else {
+                    return false;
+                };
+                state = next;
+            }
+            let back_idx = state.back_idx();
+            let front_idx = state.front_idx & 1;
+            let back_slot = state.slots[back_idx];
+            let front_slot = state.slots[front_idx];
+            let row_bytes = (output_w as usize).saturating_mul(4);
+            if !back_slot.is_valid()
+                || !front_slot.is_valid()
+                || back_slot.dimensions() != (output_w, output_h)
+                || front_slot.dimensions() != (output_w, output_h)
+                || back_slot.stride < row_bytes
+                || front_slot.stride < row_bytes
+            {
+                return false;
+            }
+            state.writer_active = true;
+            let taken = std::mem::take(&mut state.prev_front_dirty);
+            let pending = state.pending_back_dirty.clone();
+            (back_slot, front_slot, state.generation, taken, pending)
+        };
+
+        let write_ok = (|| -> bool {
+            let Some(back_slice) = (unsafe { back_slot.as_mut_slice() }) else {
+                return false;
+            };
+            let Some(front_slice) = (unsafe { front_slot.as_slice() }) else {
+                return false;
+            };
+
+            let mut catchup = subtract_dirty_rects(&taken_prev_dirty, &curr_dirty_rects);
+            if !pending_back.is_empty() && !catchup.is_empty() {
+                catchup = subtract_dirty_rects(&catchup, &pending_back);
+            }
+            for r in &catchup {
+                let c = r.clamp(output_w, output_h);
+                if c.is_empty() {
                     continue;
                 }
-                let start_off = (dirty.y as usize) * stride + (dirty.x as usize) * 4;
-                if start_off >= dst.len() {
+                let copy_bytes = (c.width as usize) * 4;
+                if c.x == 0 && c.width == output_w && back_slot.stride == front_slot.stride {
+                    let off = (c.y as usize) * back_slot.stride;
+                    let total = (c.height as usize) * back_slot.stride;
+                    if off + total <= back_slice.len() && off + total <= front_slice.len() {
+                        back_slice[off..off + total]
+                            .copy_from_slice(&front_slice[off..off + total]);
+                    }
+                } else {
+                    for row in c.y..(c.y + c.height) {
+                        let s_off = (row as usize) * front_slot.stride + (c.x as usize) * 4;
+                        let d_off = (row as usize) * back_slot.stride + (c.x as usize) * 4;
+                        if s_off + copy_bytes <= front_slice.len()
+                            && d_off + copy_bytes <= back_slice.len()
+                        {
+                            back_slice[d_off..d_off + copy_bytes]
+                                .copy_from_slice(&front_slice[s_off..s_off + copy_bytes]);
+                        }
+                    }
+                }
+            }
+
+            for dirty in &curr_dirty_rects {
+                let start_off = (dirty.y as usize) * back_slot.stride + (dirty.x as usize) * 4;
+                if start_off >= back_slice.len() {
                     return false;
                 }
                 let clamped_rect = ExclusiveRectangle {
@@ -488,20 +550,36 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
                     right: (dirty.x + dirty.width) as u16,
                     bottom: (dirty.y + dirty.height) as u16,
                 };
-                if !frame.to_bgra_into_strided(&clamped_rect, &mut dst[start_off..], stride) {
+                if !frame.to_bgra_into_strided(
+                    &clamped_rect,
+                    &mut back_slice[start_off..],
+                    back_slot.stride,
+                ) {
                     return false;
                 }
-                dirty_rects.push(dirty);
+            }
+            true
+        })();
+
+        {
+            if let Ok(mut state) = lock.lock() {
+                if write_ok && state.generation == generation {
+                    state.pending_back_dirty.extend_from_slice(&curr_dirty_rects);
+                }
+                state.writer_active = false;
+                cvar.notify_all();
             }
         }
-        if dirty_rects.is_empty() {
-            return true;
+
+        if !write_ok {
+            return false;
         }
+
         self.state.record_bitmap_update(Codec1Type::Avc444);
         let _ = tx.send(RdpEvent::Frame(FrameSurface::DibDirty {
             width: output_w,
             height: output_h,
-            dirty_rects,
+            dirty_rects: curr_dirty_rects,
         }));
         true
     }
@@ -638,7 +716,7 @@ pub fn build_egfx_client_with_dib(
     d3d11_device: Option<D3d11DeviceHandle>,
     event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
     avc420_only: bool,
-    shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
+    shared_dib: Option<Arc<SharedDibBuffer>>,
 ) -> GraphicsPipelineClient {
     let handler = Box::new(ClientEgfxHandler::with_options_and_dib(
         Arc::clone(&state),
