@@ -1,23 +1,37 @@
 //! MS-RDPEGFX (Graphics Pipeline Extension) handler and dirty-rect helpers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
-use ironrdp_egfx::pdu::CapabilitySet;
-use ironrdp_pdu::geometry::InclusiveRectangle;
-use rdp_core::DirtyRect;
+use ironrdp_egfx::decode::{DecoderFactory, GpuTextureFrame, H264Decoder};
+use ironrdp_egfx::pdu::{
+    CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitiesV107Flags, CapabilitySet, Codec1Type,
+};
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+use rdp_core::{
+    BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes, FrameSurface,
+    RdpEvent,
+};
 use tracing::{debug, info, warn};
 
-use crate::decoder::create_egfx_h264_decoder;
+use crate::decoder::{
+    DECODER_KIND_FFMPEG, DECODER_KIND_MEDIA_FOUNDATION, DECODER_KIND_NONE,
+    create_egfx_h264_decoder_with_kind,
+};
 
 /// Lock-free shared state updated by [`ClientEgfxHandler`] and read by the session loop
 /// for live telemetry and capability tracking.
 #[derive(Debug, Default)]
 pub struct EgfxState {
     active: AtomicBool,
+    gpu_zero_copy: AtomicBool,
     frames_completed: AtomicU64,
     bitmap_updates: AtomicU64,
+    h264_updates: AtomicU64,
+    last_codec: AtomicU8,
+    decoder_kind: AtomicU8,
     output_width: AtomicU32,
     output_height: AtomicU32,
 }
@@ -33,6 +47,16 @@ impl EgfxState {
     }
 
     #[inline]
+    pub fn set_gpu_zero_copy(&self, enabled: bool) {
+        self.gpu_zero_copy.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_gpu_zero_copy(&self) -> bool {
+        self.gpu_zero_copy.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     pub fn frames_completed(&self) -> u64 {
         self.frames_completed.load(Ordering::Relaxed)
     }
@@ -40,6 +64,30 @@ impl EgfxState {
     #[inline]
     pub fn bitmap_updates(&self) -> u64 {
         self.bitmap_updates.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn h264_updates(&self) -> u64 {
+        self.h264_updates.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn last_codec_name(&self) -> &'static str {
+        codec_code_to_name(self.last_codec.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_decoder_kind(&self, kind: u8) {
+        self.decoder_kind.store(kind, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn decoder_name(&self) -> &'static str {
+        match self.decoder_kind.load(Ordering::Relaxed) {
+            DECODER_KIND_FFMPEG => "FFmpeg",
+            DECODER_KIND_MEDIA_FOUNDATION => "MediaFoundation",
+            _ => "None",
+        }
     }
 
     #[inline]
@@ -54,8 +102,79 @@ impl EgfxState {
     #[inline]
     pub fn reset(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.last_codec.store(0, Ordering::Relaxed);
         self.output_width.store(0, Ordering::Relaxed);
         self.output_height.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_bitmap_update(&self, codec: Codec1Type) {
+        self.bitmap_updates.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            codec,
+            Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2
+        ) {
+            self.h264_updates.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_codec
+            .store(codec_to_code(codec), Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn codec_to_code(codec: Codec1Type) -> u8 {
+    match codec {
+        Codec1Type::Uncompressed => 1,
+        Codec1Type::RemoteFx => 2,
+        Codec1Type::ClearCodec => 3,
+        Codec1Type::Planar => 4,
+        Codec1Type::Avc420 => 5,
+        Codec1Type::Alpha => 6,
+        Codec1Type::Avc444 => 7,
+        Codec1Type::Avc444v2 => 8,
+    }
+}
+
+#[inline]
+fn codec_code_to_name(code: u8) -> &'static str {
+    match code {
+        1 => "Uncompressed",
+        2 => "RemoteFX",
+        3 => "ClearCodec",
+        4 => "Planar",
+        5 => "AVC420",
+        6 => "Alpha",
+        7 => "AVC444",
+        8 => "AVC444v2",
+        _ => "",
+    }
+}
+
+#[inline]
+fn capability_avc_flags(caps: &CapabilitySet) -> (bool, bool) {
+    match caps {
+        CapabilitySet::V8 { .. } => (false, false),
+        CapabilitySet::V8_1 { flags } => (flags.contains(CapabilitiesV81Flags::AVC420_ENABLED), false),
+        CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+            let avc = !flags.contains(CapabilitiesV10Flags::AVC_DISABLED);
+            (avc, avc)
+        }
+        CapabilitySet::V10_1 => (true, true),
+        CapabilitySet::V10_3 { flags } => {
+            let avc = !flags.contains(CapabilitiesV103Flags::AVC_DISABLED);
+            (avc, avc)
+        }
+        CapabilitySet::V10_4 { flags }
+        | CapabilitySet::V10_5 { flags }
+        | CapabilitySet::V10_6 { flags }
+        | CapabilitySet::V10_6Err { flags } => {
+            let avc = !flags.contains(CapabilitiesV104Flags::AVC_DISABLED);
+            (avc, avc)
+        }
+        CapabilitySet::V10_7 { flags } => {
+            let avc = !flags.contains(CapabilitiesV107Flags::AVC_DISABLED);
+            (avc, avc)
+        }
     }
 }
 
@@ -66,18 +185,44 @@ impl EgfxState {
 /// lifecycle tracing only).
 pub struct ClientEgfxHandler {
     state: Arc<EgfxState>,
+    event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+    patch_tx: crossbeam_channel::Sender<Vec<u8>>,
+    patch_rx: crossbeam_channel::Receiver<Vec<u8>>,
 }
 
 impl ClientEgfxHandler {
     pub fn new(state: Arc<EgfxState>) -> Self {
-        Self { state }
+        Self::with_event_tx(state, None)
+    }
+
+    pub fn with_event_tx(
+        state: Arc<EgfxState>,
+        event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+    ) -> Self {
+        let (patch_tx, patch_rx) = crossbeam_channel::bounded(8);
+        Self {
+            state,
+            event_tx,
+            patch_tx,
+            patch_rx,
+        }
+    }
+
+    fn checkout_patch_buf(&self, min_len: usize) -> Vec<u8> {
+        let mut buf = self.patch_rx.try_recv().unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < min_len {
+            buf.reserve(min_len - buf.capacity());
+        }
+        buf
     }
 }
 
 impl GraphicsPipelineHandler for ClientEgfxHandler {
     fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
         self.state.active.store(true, Ordering::Relaxed);
-        info!(?caps, "EGFX capabilities confirmed by server");
+        let (avc420, avc444) = capability_avc_flags(caps);
+        info!(?caps, avc420, avc444, "EGFX capabilities confirmed by server");
     }
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
@@ -108,7 +253,7 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
     }
 
     fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
-        self.state.bitmap_updates.fetch_add(1, Ordering::Relaxed);
+        self.state.record_bitmap_update(update.codec_id);
         debug!(
             surface_id = update.surface_id,
             codec = ?update.codec_id,
@@ -127,30 +272,139 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
         self.state.active.store(false, Ordering::Relaxed);
         info!("EGFX dynamic virtual channel closed");
     }
-}
 
-/// Builds a configured [`GraphicsPipelineClient`] with optional Windows Media Foundation H.264
-/// decoding (when `enable_h264` is true and available) and a per-surface decoder factory.
-pub fn build_egfx_client(state: Arc<EgfxState>, enable_h264: bool) -> GraphicsPipelineClient {
-    let handler = Box::new(ClientEgfxHandler::new(state));
-    let h264_decoder = if enable_h264 {
-        create_egfx_h264_decoder()
-    } else {
-        None
-    };
-    let mut client = GraphicsPipelineClient::new(handler, h264_decoder);
-
-    #[cfg(windows)]
-    if enable_h264 {
-        client = client.with_h264_decoder_factory(Box::new(|| {
-            ironrdp_egfx_native::MediaFoundationH264Decoder::new(
-                ironrdp_egfx_native::YuvMatrix::Bt709Full,
-            )
-            .ok()
-            .map(|d| Box::new(d) as Box<dyn ironrdp_egfx::decode::H264Decoder>)
+    fn on_gpu_surface(&mut self, _surface_id: u16, frame: GpuTextureFrame) -> bool {
+        if !self.state.is_gpu_zero_copy() {
+            return false;
+        }
+        let Some(tx) = &self.event_tx else {
+            return false;
+        };
+        let texture = match frame.release_guard {
+            Some(guard) => {
+                D3d11TextureHandle::with_guard(frame.texture_ptr as *mut std::ffi::c_void, guard)
+            }
+            None => D3d11TextureHandle::from_raw_addr(frame.texture_ptr),
+        };
+        let Some(texture) = texture else {
+            return false;
+        };
+        let _ = tx.send(RdpEvent::Frame(FrameSurface::D3d11Texture {
+            width: frame.width,
+            height: frame.height,
+            subresource_index: frame.subresource_index,
+            texture,
         }));
+        true
     }
 
+    fn on_bgra_patches(
+        &mut self,
+        _surface_id: u16,
+        output_w: u32,
+        output_h: u32,
+        patches: &[(ExclusiveRectangle, Vec<u8>)],
+    ) -> bool {
+        let Some(tx) = &self.event_tx else {
+            return false;
+        };
+        if patches.is_empty() || output_w == 0 || output_h == 0 {
+            return false;
+        }
+        self.state.record_bitmap_update(Codec1Type::Avc444);
+
+        let mut bgra_patches = Vec::with_capacity(patches.len());
+        for (rect, bytes) in patches {
+            let x = u32::from(rect.left);
+            let y = u32::from(rect.top);
+            let w = u32::from(rect.right.saturating_sub(rect.left));
+            let h = u32::from(rect.bottom.saturating_sub(rect.top));
+            let dirty = DirtyRect::new(x, y, w, h).clamp(output_w, output_h);
+            if dirty.is_empty() {
+                continue;
+            }
+            let stride = w.saturating_mul(4);
+            let needed = (stride as usize).saturating_mul(dirty.height as usize);
+            if bytes.len() < needed {
+                continue;
+            }
+            let mut buf = self.checkout_patch_buf(needed);
+            buf.extend_from_slice(&bytes[..needed]);
+            bgra_patches.push(BgraPatch {
+                rect: dirty,
+                stride,
+                data: FrameBytes::pooled(buf, needed, self.patch_tx.clone()),
+            });
+        }
+        if bgra_patches.is_empty() {
+            return true;
+        }
+        let _ = tx.send(RdpEvent::Frame(FrameSurface::BgraPatches {
+            width: output_w,
+            height: output_h,
+            patches: bgra_patches,
+        }));
+        true
+    }
+}
+
+/// Creates a primary H.264 decoder and optional per-surface factory, updating `state` telemetry.
+pub fn create_egfx_decoder_and_factory(
+    state: &Arc<EgfxState>,
+    d3d11_device: Option<D3d11DeviceHandle>,
+    enable_h264: bool,
+) -> (Option<Box<dyn H264Decoder>>, Option<DecoderFactory>) {
+    if !enable_h264 {
+        state.set_decoder_kind(DECODER_KIND_NONE);
+        return (None, None);
+    }
+
+    let dev_ptr = d3d11_device.as_ref().map(|d| d.as_ptr());
+    let (h264_decoder, kind) = create_egfx_h264_decoder_with_kind(dev_ptr);
+    state.set_decoder_kind(kind);
+
+    #[cfg(windows)]
+    let factory: Option<DecoderFactory> = {
+        let factory_state = Arc::clone(state);
+        let factory_dev = d3d11_device;
+        Some(Box::new(move || {
+            let ptr = factory_dev.as_ref().map(|d| d.as_ptr());
+            let (dec, kind) = create_egfx_h264_decoder_with_kind(ptr);
+            if dec.is_some() {
+                factory_state.set_decoder_kind(kind);
+            }
+            dec
+        }))
+    };
+
+    #[cfg(not(windows))]
+    let factory: Option<DecoderFactory> = None;
+
+    (h264_decoder, factory)
+}
+
+/// Builds a configured [`GraphicsPipelineClient`] with optional D3D11VA zero-copy GPU output.
+pub fn build_egfx_client(state: Arc<EgfxState>, enable_h264: bool) -> GraphicsPipelineClient {
+    build_egfx_client_with_gpu(state, enable_h264, None, None)
+}
+
+/// Builds a configured [`GraphicsPipelineClient`] with optional shared `ID3D11Device` for
+/// D3D11VA zero-copy decoding and `event_tx` for direct `FrameSurface::D3d11Texture` emission.
+pub fn build_egfx_client_with_gpu(
+    state: Arc<EgfxState>,
+    enable_h264: bool,
+    d3d11_device: Option<D3d11DeviceHandle>,
+    event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+) -> GraphicsPipelineClient {
+    let handler = Box::new(ClientEgfxHandler::with_event_tx(
+        Arc::clone(&state),
+        event_tx,
+    ));
+    let (h264_decoder, factory) = create_egfx_decoder_and_factory(&state, d3d11_device, enable_h264);
+    let mut client = GraphicsPipelineClient::new(handler, h264_decoder);
+    if let Some(factory) = factory {
+        client = client.with_h264_decoder_factory(factory);
+    }
     client
 }
 
@@ -245,7 +499,10 @@ mod tests {
 
         // Both H.264-enabled and H.264-disabled clients construct cleanly.
         let _hw = build_egfx_client(Arc::clone(&state), true);
+        #[cfg(windows)]
+        assert_eq!(state.decoder_name(), "FFmpeg");
         let _sw = build_egfx_client(Arc::clone(&state), false);
+        assert_eq!(state.decoder_name(), "None");
 
         state.active.store(true, Ordering::Relaxed);
         state.output_width.store(1920, Ordering::Relaxed);
@@ -253,5 +510,25 @@ mod tests {
         state.reset();
         assert!(!state.is_active());
         assert_eq!(state.output_dimensions(), (0, 0));
+    }
+
+    #[test]
+    fn egfx_state_tracks_codec_stats() {
+        let state = EgfxState::new();
+        let mut handler = ClientEgfxHandler::new(Arc::clone(&state));
+        handler.on_capabilities_confirmed(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        });
+        assert!(state.is_active());
+
+        state.record_bitmap_update(Codec1Type::ClearCodec);
+        assert_eq!(state.bitmap_updates(), 1);
+        assert_eq!(state.h264_updates(), 0);
+        assert_eq!(state.last_codec_name(), "ClearCodec");
+
+        state.record_bitmap_update(Codec1Type::Avc420);
+        assert_eq!(state.bitmap_updates(), 2);
+        assert_eq!(state.h264_updates(), 1);
+        assert_eq!(state.last_codec_name(), "AVC420");
     }
 }

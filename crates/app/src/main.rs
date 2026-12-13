@@ -2,6 +2,9 @@ mod logging;
 mod storage;
 mod telemetry;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -950,11 +953,20 @@ fn main() -> Result<()> {
         .name("rdp-proc-telemetry".to_string())
         .spawn(move || {
             let mut monitor = ProcessMonitor::new();
+            let mut last_cpu_tenths: Option<i32> = None;
+            let mut last_mem_mb: Option<i32> = None;
             loop {
                 match shutdown_rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                         let sample = monitor.sample();
+                        let cpu_tenths = (sample.cpu_percent.max(0.0) * 10.0).round() as i32;
+                        let mem_mb = sample.memory_mb.max(0.0).round() as i32;
+                        if last_cpu_tenths == Some(cpu_tenths) && last_mem_mb == Some(mem_mb) {
+                            continue;
+                        }
+                        last_cpu_tenths = Some(cpu_tenths);
+                        last_mem_mb = Some(mem_mb);
                         let _ = slint::invoke_from_event_loop(move || {
                             with_ui(|ui| {
                                 ui.update_process_stats(sample.cpu_percent, sample.memory_mb);

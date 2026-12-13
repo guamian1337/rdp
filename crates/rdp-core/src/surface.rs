@@ -1,9 +1,122 @@
 use std::any::Any;
 use std::ffi::c_void;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+const MAX_POOLED_BUFFER_BYTES: usize = 36 * 1024 * 1024;
+
+enum FrameBytesStorage {
+    Vec {
+        buf: Vec<u8>,
+        len: usize,
+        return_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    },
+    Shared(Arc<[u8]>),
+}
+
+struct FrameBytesInner {
+    storage: FrameBytesStorage,
+}
+
+impl Drop for FrameBytesInner {
+    fn drop(&mut self) {
+        if let FrameBytesStorage::Vec {
+            buf,
+            return_tx: Some(tx),
+            ..
+        } = &mut self.storage
+        {
+            let mut owned = std::mem::take(buf);
+            if owned.capacity() <= MAX_POOLED_BUFFER_BYTES {
+                owned.clear();
+                let _ = tx.try_send(owned);
+            }
+        }
+    }
+}
+
+/// Reference-counted frame pixel buffer that optionally returns its backing `Vec<u8>`
+/// to a [`crossbeam_channel::Sender`] pool when the last clone is dropped.
+#[derive(Clone)]
+pub struct FrameBytes(Arc<FrameBytesInner>);
+
+impl FrameBytes {
+    /// Wraps `buf` (valid up to `len` bytes) and returns `buf` to `return_tx` on drop
+    /// if its capacity is at most 36 MiB.
+    pub fn pooled(
+        buf: Vec<u8>,
+        len: usize,
+        return_tx: crossbeam_channel::Sender<Vec<u8>>,
+    ) -> Self {
+        let clamped_len = len.min(buf.len());
+        Self(Arc::new(FrameBytesInner {
+            storage: FrameBytesStorage::Vec {
+                buf,
+                len: clamped_len,
+                return_tx: Some(return_tx),
+            },
+        }))
+    }
+}
+
+impl Deref for FrameBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.0.storage {
+            FrameBytesStorage::Vec { buf, len, .. } => &buf[..(*len).min(buf.len())],
+            FrameBytesStorage::Shared(arc) => arc.as_ref(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for FrameBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl fmt::Debug for FrameBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBytes")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl PartialEq for FrameBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for FrameBytes {}
+
+impl From<Vec<u8>> for FrameBytes {
+    fn from(buf: Vec<u8>) -> Self {
+        let len = buf.len();
+        Self(Arc::new(FrameBytesInner {
+            storage: FrameBytesStorage::Vec {
+                buf,
+                len,
+                return_tx: None,
+            },
+        }))
+    }
+}
+
+impl From<Arc<[u8]>> for FrameBytes {
+    fn from(arc: Arc<[u8]>) -> Self {
+        Self(Arc::new(FrameBytesInner {
+            storage: FrameBytesStorage::Shared(arc),
+        }))
+    }
+}
 
 /// A dirty sub-rectangle within a frame surface (in pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -143,7 +256,7 @@ pub enum FrameSurfaceKind {
 pub struct BgraPatch {
     pub rect: DirtyRect,
     pub stride: u32,
-    pub data: Arc<[u8]>,
+    pub data: FrameBytes,
 }
 
 /// Unified video/desktop frame surface passed from `rdp-client` to `rdp-render`.
@@ -155,7 +268,7 @@ pub enum FrameSurface {
         width: u32,
         height: u32,
         stride: u32,
-        data: Arc<[u8]>,
+        data: FrameBytes,
         dirty_rects: Vec<DirtyRect>,
     },
 

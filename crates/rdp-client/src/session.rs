@@ -11,6 +11,7 @@ use ironrdp_connector::{
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::geometry::Rectangle as _;
@@ -22,7 +23,7 @@ use ironrdp_tls::CertificateValidation;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, single_sequence_step_read};
 use rdp_core::{
     ActiveRenderBackend, BgraPatch, CoreError, CoreResult, D3d11DeviceHandle, DirtyRect,
-    FrameSurface, InputEvent, PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig,
+    FrameBytes, FrameSurface, InputEvent, PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig,
     SessionMetrics, SessionState, VideoDecoderHook,
 };
 use tokio::net::TcpStream;
@@ -30,7 +31,10 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::decoder::D3d11VaDecoderHook;
-use crate::egfx::{EgfxState, build_egfx_client, damage_regions_to_dirty_rects};
+use crate::egfx::{
+    EgfxState, build_egfx_client_with_gpu, create_egfx_decoder_and_factory,
+    damage_regions_to_dirty_rects,
+};
 use crate::input::InputTranslator;
 
 struct NoopNetworkClient;
@@ -258,6 +262,13 @@ async fn run_single_session(
 
     let egfx_state = EgfxState::new();
     let egfx_state_for_connect = Arc::clone(&egfx_state);
+    let d3d11_for_egfx = if prefer_hw_decode {
+        attached_device.clone()
+    } else {
+        None
+    };
+    egfx_state.set_gpu_zero_copy(d3d11_for_egfx.is_some());
+    let egfx_event_tx = Some(event_tx.clone());
 
     let Some((mut framed, connection_result)) = run_with_disconnect_abort(cmd_rx, attached_device, async {
         let tcp_stream = TcpStream::connect(&addr)
@@ -270,9 +281,11 @@ async fn run_single_session(
 
         let mut drdynvc = DrdynvcClient::new();
         if config.enable_egfx {
-            drdynvc = drdynvc.with_dynamic_channel(build_egfx_client(
+            drdynvc = drdynvc.with_dynamic_channel(build_egfx_client_with_gpu(
                 egfx_state_for_connect,
-                prefer_hw_decode,
+                true,
+                d3d11_for_egfx,
+                egfx_event_tx,
             ));
         }
         drdynvc = drdynvc.with_dynamic_channel(DisplayControlClient::new(|caps| {
@@ -364,6 +377,7 @@ async fn run_single_session(
     }
     .build();
     let mut input_translator = InputTranslator::new();
+    let frame_pool = FrameBufferPool::new(8);
 
     let _ = event_tx.send(RdpEvent::StateChanged(SessionState::Connected));
     let _ = event_tx.send(RdpEvent::DesktopResized {
@@ -522,6 +536,7 @@ async fn run_single_session(
                         &image,
                         &damage,
                         &region,
+                        &frame_pool,
                         event_tx,
                         &mut frames_in_window,
                         &mut total_frames,
@@ -580,6 +595,7 @@ async fn run_single_session(
                                             &image,
                                             &damage,
                                             &region,
+                                            &frame_pool,
                                             event_tx,
                                             &mut frames_in_window,
                                             &mut total_frames,
@@ -622,7 +638,16 @@ async fn run_single_session(
                     }
                     RdpCommand::AttachD3d11Device(handle) => {
                         *attached_device = handle.clone();
-                        let _ = decoder_hook.attach_d3d11_device(handle);
+                        let _ = decoder_hook.attach_d3d11_device(handle.clone());
+                        let egfx_dev = if prefer_hw_decode { handle } else { None };
+                        egfx_state.set_gpu_zero_copy(egfx_dev.is_some());
+                        if let Some(mut gfx) =
+                            active_stage.get_dvc_mut::<GraphicsPipelineClient>()
+                        {
+                            let (dec, factory) =
+                                create_egfx_decoder_and_factory(&egfx_state, egfx_dev, true);
+                            gfx.processor_mut().replace_h264_decoder(dec, factory);
+                        }
                     }
                     RdpCommand::Connect(_) => {
                         warn!("Ignoring Connect command while a session is already active");
@@ -663,6 +688,10 @@ async fn run_single_session(
                     gpu_name,
                     frames_presented: total_frames,
                     frames_dropped: 0,
+                    h264_updates: egfx_state.h264_updates(),
+                    bitmap_updates: egfx_state.bitmap_updates(),
+                    last_codec: egfx_state.last_codec_name().to_string(),
+                    decoder_name: egfx_state.decoder_name().to_string(),
                 };
                 let _ = event_tx.send(RdpEvent::Metrics(metrics));
             }
@@ -703,6 +732,32 @@ async fn next_coalesced_command(
     }
 }
 
+struct FrameBufferPool {
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    rx: crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl FrameBufferPool {
+    fn new(capacity: usize) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(capacity);
+        Self { tx, rx }
+    }
+
+    fn checkout(&self, min_len: usize) -> Vec<u8> {
+        let mut buf = self.rx.try_recv().unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < min_len {
+            buf.reserve(min_len - buf.capacity());
+        }
+        buf
+    }
+
+    fn wrap(&self, buf: Vec<u8>) -> FrameBytes {
+        let len = buf.len();
+        FrameBytes::pooled(buf, len, self.tx.clone())
+    }
+}
+
 fn union_dirty_rects(rects: &[DirtyRect], max_w: u32, max_h: u32) -> Option<DirtyRect> {
     let first = rects.first()?;
     let mut min_x = first.x;
@@ -732,6 +787,7 @@ fn emit_graphics_update(
     image: &DecodedImage,
     damage: &[ironrdp_pdu::geometry::InclusiveRectangle],
     region: &ironrdp_pdu::geometry::InclusiveRectangle,
+    pool: &FrameBufferPool,
     event_tx: &crossbeam_channel::Sender<RdpEvent>,
     frames_in_window: &mut u64,
     total_frames: &mut u64,
@@ -757,11 +813,14 @@ fn emit_graphics_update(
         || total_pixels == 0
         || dirty_pixels.saturating_mul(100) >= total_pixels.saturating_mul(60)
     {
+        let src = image.data();
+        let mut buf = pool.checkout(src.len());
+        buf.extend_from_slice(src);
         FrameSurface::BgraDirty {
             width: w,
             height: h,
             stride: w.saturating_mul(4),
-            data: Arc::from(image.data()),
+            data: pool.wrap(buf),
             dirty_rects: if effective_rects.is_empty() {
                 vec![DirtyRect::full(w, h)]
             } else {
@@ -774,7 +833,7 @@ fn emit_graphics_update(
         let mut patches = Vec::with_capacity(effective_rects.len());
         for rect in effective_rects {
             let row_bytes = (rect.width as usize).saturating_mul(4);
-            let mut buf = Vec::with_capacity(row_bytes.saturating_mul(rect.height as usize));
+            let mut buf = pool.checkout(row_bytes.saturating_mul(rect.height as usize));
             for row in 0..rect.height as usize {
                 let src_offset = (rect.y as usize + row)
                     .saturating_mul(src_stride)
@@ -786,7 +845,7 @@ fn emit_graphics_update(
             patches.push(BgraPatch {
                 rect,
                 stride: rect.width.saturating_mul(4),
-                data: Arc::from(buf),
+                data: pool.wrap(buf),
             });
         }
         FrameSurface::BgraPatches {
@@ -935,6 +994,7 @@ mod tests {
             bottom: 51,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
+        let pool = FrameBufferPool::new(4);
         let mut frames_in_window = 0;
         let mut total_frames = 0;
 
@@ -942,6 +1002,7 @@ mod tests {
             &image,
             std::slice::from_ref(&region),
             &region,
+            &pool,
             &tx,
             &mut frames_in_window,
             &mut total_frames,
@@ -977,6 +1038,7 @@ mod tests {
             bottom: 69,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
+        let pool = FrameBufferPool::new(4);
         let mut frames_in_window = 0;
         let mut total_frames = 0;
 
@@ -984,6 +1046,7 @@ mod tests {
             &image,
             std::slice::from_ref(&region),
             &region,
+            &pool,
             &tx,
             &mut frames_in_window,
             &mut total_frames,
@@ -994,6 +1057,8 @@ mod tests {
             event,
             RdpEvent::Frame(FrameSurface::BgraDirty { width: 100, height: 100, .. })
         ));
+        drop(event);
+        assert!(pool.rx.try_recv().is_ok());
     }
 
     #[test]
@@ -1014,6 +1079,7 @@ mod tests {
             bottom: 1,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
+        let pool = FrameBufferPool::new(4);
         let mut frames_in_window = 0;
         let mut total_frames = 0;
 
@@ -1021,6 +1087,7 @@ mod tests {
             &image,
             &damage,
             &region,
+            &pool,
             &tx,
             &mut frames_in_window,
             &mut total_frames,
@@ -1069,6 +1136,7 @@ mod tests {
             bottom: 255,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
+        let pool = FrameBufferPool::new(4);
         let mut frames_in_window = 0;
         let mut total_frames = 0;
 
@@ -1076,6 +1144,7 @@ mod tests {
             &image,
             &damage,
             &region,
+            &pool,
             &tx,
             &mut frames_in_window,
             &mut total_frames,

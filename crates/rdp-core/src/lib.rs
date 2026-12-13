@@ -24,12 +24,13 @@ pub use presenter::{
 pub use session::{
     PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig, SessionMetrics, SessionState,
 };
-pub use surface::{BgraPatch, D3d11TextureHandle, DirtyRect, FrameSurface, FrameSurfaceKind};
+pub use surface::{
+    BgraPatch, D3d11TextureHandle, DirtyRect, FrameBytes, FrameSurface, FrameSurfaceKind,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn default_local_test_profile_matches_spec() {
@@ -53,7 +54,7 @@ mod tests {
             width: 320,
             height: 240,
             stride: 320 * 4,
-            data: Arc::from(vec![0u8; 320 * 240 * 4]),
+            data: FrameBytes::from(vec![0u8; 320 * 240 * 4]),
             dirty_rects: vec![clamped],
         };
         assert_eq!(surface.dimensions(), (320, 240));

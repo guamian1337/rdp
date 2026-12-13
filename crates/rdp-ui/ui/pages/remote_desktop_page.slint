@@ -48,6 +48,7 @@ export component RemoteDesktopPage inherits VerticalLayout {
     in property <string> bandwidth-text: "0 kbps";
     in property <bool> egfx-active: false;
     in property <bool> hw-decode-active: false;
+    in property <string> decoder-badge-text: "SW Decode";
     in property <int> dirty-rect-count: 0;
 
     // Saved profiles for quick-launch list
@@ -439,7 +440,7 @@ export component RemoteDesktopPage inherits VerticalLayout {
             VerticalLayout {
                 alignment: center;
                 TagPill {
-                    text: root.hw-decode-active ? "D3D11VA HW" : "SW Decode";
+                    text: root.decoder-badge-text;
                     tone: root.hw-decode-active ? "accent" : "neutral";
                     mono: true;
                 }

@@ -23,8 +23,9 @@ pub use hwnd_host::HwndHost;
 pub use nv12::nv12_to_bgra;
 pub use rdp_core::{
     ActiveRenderBackend, CoreError, CoreResult, D3d11DeviceHandle, D3d11DeviceProvider,
-    FrameSurface, GpuAdapterInfo, GpuDeviceConfig, InputCallback, InputEvent, PointerUpdate,
-    PresentStats, RawHwnd, RenderBackend, ScaleMode, ViewportPresenter, ViewportRect,
+    FrameBytes, FrameSurface, GpuAdapterInfo, GpuDeviceConfig, InputCallback, InputEvent,
+    PointerUpdate, PresentStats, RawHwnd, RenderBackend, ScaleMode, ViewportPresenter,
+    ViewportRect,
 };
 
 struct CpuRenderState {
@@ -188,7 +189,7 @@ impl Win32ViewportPresenter {
             width: w,
             height: h,
             stride: w * 4,
-            data: std::sync::Arc::from(fb),
+            data: FrameBytes::from(fb.to_vec()),
             dirty_rects: Vec::new(),
         })
     }
@@ -299,11 +300,6 @@ impl Win32ViewportPresenter {
                     match d3d11.present(surface, self.scale_mode) {
                         Ok(dirty_rect_count) => {
                             total_dirty += dirty_rect_count;
-                            if Self::is_cpu_backed_surface(surface) {
-                                let mut guard =
-                                    self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = guard.cpu.update_framebuffer(surface);
-                            }
                         }
                         Err(CoreError::DeviceLost(reason)) => {
                             self.trigger_cpu_fallback(&reason);
@@ -902,15 +898,11 @@ mod tests {
             width: 4,
             height: 4,
             stride: 16,
-            data: Arc::from(vec![0x11u8; 4 * 4 * 4]),
+            data: vec![0x11u8; 4 * 4 * 4].into(),
             dirty_rects: vec![],
         };
         assert_eq!(cpu.update_framebuffer(&frame1).unwrap(), 1);
-        assert!(
-            cpu.framebuffer()
-                .chunks_exact(4)
-                .all(|px| px == [0x11, 0x11, 0x11, 0xFF])
-        );
+        assert!(cpu.framebuffer().iter().all(|&b| b == 0x11));
 
         // Update only pixel (1, 1) to 0xAA via dirty rect
         let mut data2 = vec![0x00u8; 4 * 4 * 4];
@@ -920,13 +912,13 @@ mod tests {
             width: 4,
             height: 4,
             stride: 16,
-            data: Arc::from(data2),
+            data: data2.into(),
             dirty_rects: vec![DirtyRect::new(1, 1, 1, 1)],
         };
         assert_eq!(cpu.update_framebuffer(&frame2).unwrap(), 1);
         // Modified pixel updated, untouched pixels preserved!
         assert_eq!(&cpu.framebuffer()[off..off + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
-        assert_eq!(&cpu.framebuffer()[0..4], &[0x11, 0x11, 0x11, 0xFF]);
+        assert_eq!(&cpu.framebuffer()[0..4], &[0x11, 0x11, 0x11, 0x11]);
     }
 
     #[test]
@@ -1005,7 +997,7 @@ mod tests {
             width: 64,
             height: 64,
             stride: 64 * 4,
-            data: Arc::from(vec![0x80u8; 64 * 64 * 4]),
+            data: vec![0x80u8; 64 * 64 * 4].into(),
             dirty_rects: vec![DirtyRect::new(8, 8, 16, 16)],
         };
         let stats1 = presenter
@@ -1151,7 +1143,7 @@ mod tests {
             width: 8,
             height: 8,
             stride: 32,
-            data: Arc::from(vec![0x11u8; 8 * 8 * 4]),
+            data: vec![0x11u8; 8 * 8 * 4].into(),
             dirty_rects: vec![],
         };
         assert_eq!(presenter.present(init_bgra).expect("present init").dirty_rect_count, 1);
@@ -1161,7 +1153,7 @@ mod tests {
             width: 8,
             height: 8,
             stride: 32,
-            data: Arc::from(vec![0x55u8; 8 * 8 * 4]),
+            data: vec![0x55u8; 8 * 8 * 4].into(),
             dirty_rects: vec![DirtyRect::new(100, 100, 4, 4)],
         };
         let stats_oob = presenter.present(oob_bgra).expect("present oob");
@@ -1176,7 +1168,7 @@ mod tests {
                 width: 8,
                 height: 8,
                 stride: 32,
-                data: Arc::from(buf1),
+                data: buf1.into(),
                 dirty_rects: vec![DirtyRect::new(0, 0, 1, 1)],
             })
             .expect("present hidden 1");
@@ -1189,7 +1181,7 @@ mod tests {
                 width: 8,
                 height: 8,
                 stride: 32,
-                data: Arc::from(buf2),
+                data: buf2.into(),
                 dirty_rects: vec![DirtyRect::new(3, 2, 1, 1)],
             })
             .expect("present hidden 2");
@@ -1229,10 +1221,11 @@ mod tests {
         let patch = rdp_core::BgraPatch {
             rect: DirtyRect::new(2, 1, 2, 2),
             stride: 8,
-            data: Arc::from(vec![
+            data: vec![
                 0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, // row 1
                 0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF, // row 2
-            ]),
+            ]
+            .into(),
         };
         let count = cpu
             .update_framebuffer(&FrameSurface::BgraPatches {
@@ -1303,7 +1296,7 @@ mod tests {
             width: 32,
             height: 32,
             stride: 32 * 4,
-            data: Arc::from(vec![0x22u8; 32 * 32 * 4]),
+            data: vec![0x22u8; 32 * 32 * 4].into(),
             dirty_rects: vec![],
         };
         let f2 = FrameSurface::BgraPatches {
@@ -1312,7 +1305,7 @@ mod tests {
             patches: vec![rdp_core::BgraPatch {
                 rect: DirtyRect::new(4, 4, 8, 8),
                 stride: 8 * 4,
-                data: Arc::from(vec![0x88u8; 8 * 8 * 4]),
+                data: vec![0x88u8; 8 * 8 * 4].into(),
             }],
         };
         let stats = presenter.present_batch(&[f1, f2]).expect("present_batch");
@@ -1326,7 +1319,7 @@ mod tests {
             patches: vec![rdp_core::BgraPatch {
                 rect: DirtyRect::new(10, 10, 4, 4),
                 stride: 4 * 4,
-                data: Arc::from(vec![0xCCu8; 4 * 4 * 4]),
+                data: vec![0xCCu8; 4 * 4 * 4].into(),
             }],
         };
         let stats3 = presenter.present(f3).expect("present scaled incremental");

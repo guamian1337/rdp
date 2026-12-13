@@ -23,6 +23,10 @@ ironrdp-egfx.workspace = true
 ironrdp-egfx-native.workspace = true
 ironrdp-input.workspace = true
 ironrdp-displaycontrol.workspace = true
+yuvutils-rs = "0.8"
+
+[build-dependencies]
+cc = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

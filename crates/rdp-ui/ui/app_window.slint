@@ -165,6 +165,8 @@ export component AppWindow inherits Window {
     in-out property <string> process-cpu-text: "0.0%";
     in-out property <string> process-mem-text: "0 MB";
     in-out property <string> frames-summary-text: "0 presented / 0 dropped";
+    in-out property <string> codec-stats-text: "等待编码";
+    in-out property <string> decoder-badge-text: "SW Decode";
 
     // =========================================================================
     // Profiles, Extensions & Logs Models
@@ -525,6 +527,7 @@ export component AppWindow inherits Window {
                     bandwidth-text: root.bandwidth-text;
                     egfx-active: root.egfx-active;
                     hw-decode-active: root.hw-decode-active;
+                    decoder-badge-text: root.decoder-badge-text;
                     dirty-rect-count: root.dirty-rect-count;
                     profiles: root.profiles;
 
@@ -615,11 +618,13 @@ export component AppWindow inherits Window {
                     surface-kind-text: root.surface-kind-text;
                     egfx-active: root.egfx-active;
                     hw-decode-active: root.hw-decode-active;
+                    decoder-badge-text: root.decoder-badge-text;
                     resolution-text: root.resolution-text;
                     bandwidth-text: root.bandwidth-text;
                     process-cpu-text: root.process-cpu-text;
                     process-mem-text: root.process-mem-text;
                     frames-summary-text: root.frames-summary-text;
+                    codec-stats-text: root.codec-stats-text;
                     logs: root.logs;
                     log-file-path: root.log-file-path;
                     clear-logs-requested => { root.clear-logs-requested(); }
@@ -741,7 +746,7 @@ export component AppWindow inherits Window {
                     }
 
                     Text {
-                        text: root.present-ms-text + " · " + (root.hw-decode-active ? "HW Decode" : "SW Decode");
+                        text: root.present-ms-text + " · " + root.decoder-badge-text;
                         font-family: Theme.font-mono;
                         font-size: 11px;
                         color: Theme.text-muted;

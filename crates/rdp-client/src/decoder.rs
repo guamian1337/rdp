@@ -1,34 +1,424 @@
-//! Hardware (D3D11VA) and Media Foundation H.264 video decoder hooks for IronRDP EGFX.
+//! Hardware (D3D11VA) and FFmpeg / Media Foundation H.264 video decoder hooks for IronRDP EGFX.
 
-use std::sync::Arc;
-
-use ironrdp_egfx::decode::H264Decoder;
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecoderError, DecoderResult, GpuTextureFrame, H264Decoder, Yuv420Frame,
+};
 use rdp_core::{
-    CoreError, CoreResult, D3d11DeviceHandle, DirtyRect, EncodedVideoFrame, FrameSurface,
-    VideoDecoderHook,
+    CoreError, CoreResult, D3d11DeviceHandle, DirtyRect, EncodedVideoFrame, FrameBytes,
+    FrameSurface, VideoDecoderHook,
 };
 use tracing::{debug, info, warn};
 
-/// Creates the default platform H.264 decoder for [`ironrdp_egfx::GraphicsPipelineClient`].
-///
-/// On Windows, this initializes [`ironrdp_egfx_native::MediaFoundationH264Decoder`] configured
-/// with `YuvMatrix::Bt709Full` (matching MS-RDPEGFX AVC420 colorimetry). Returns `None` if
-/// initialization fails so the session can still fall back to non-H.264 codecs (ClearCodec,
-/// RemoteFX, Planar, Uncompressed, or FastPath bitmaps).
 #[cfg(windows)]
-pub fn create_egfx_h264_decoder() -> Option<Box<dyn H264Decoder>> {
+mod ffmpeg_ffi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct FfmpegH264Ctx {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct FfmpegDecodedFrame {
+        pub width: libc_int,
+        pub height: libc_int,
+        pub format: libc_int,
+        pub data: [*const u8; 3],
+        pub linesize: [libc_int; 3],
+    }
+
+    #[repr(C)]
+    pub struct FfmpegD3d11Frame {
+        pub width: libc_int,
+        pub height: libc_int,
+        pub subresource_index: u32,
+        pub texture_ptr: *mut c_void,
+    }
+
+    #[allow(non_camel_case_types)]
+    pub type libc_int = i32;
+
+    unsafe extern "C" {
+        pub fn ffmpeg_h264_create(
+            prefer_hw_d3d11: libc_int,
+            d3d11_device: *mut c_void,
+        ) -> *mut FfmpegH264Ctx;
+        pub fn ffmpeg_h264_decode_yuv(
+            ctx: *mut FfmpegH264Ctx,
+            data: *const u8,
+            len: libc_int,
+            out: *mut FfmpegDecodedFrame,
+        ) -> libc_int;
+        pub fn ffmpeg_h264_decode_d3d11(
+            ctx: *mut FfmpegH264Ctx,
+            data: *const u8,
+            len: libc_int,
+            out: *mut FfmpegD3d11Frame,
+        ) -> libc_int;
+        pub fn ffmpeg_h264_reset(ctx: *mut FfmpegH264Ctx);
+        pub fn ffmpeg_h264_destroy(ctx: *mut FfmpegH264Ctx);
+    }
+}
+
+/// RAII COM guard releasing an `AddRef`d `ID3D11Texture2D` when the `FrameSurface` is dropped.
+#[cfg(windows)]
+#[allow(dead_code)]
+struct ComTextureGuard(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D);
+
+#[cfg(windows)]
+// SAFETY: `ID3D11Texture2D` COM refcounting and shared multithread-protected D3D11 textures
+// are safe to transfer and drop across threads.
+unsafe impl Send for ComTextureGuard {}
+#[cfg(windows)]
+unsafe impl Sync for ComTextureGuard {}
+
+/// Low-latency FFmpeg 9.1 H.264 decoder (slice-threaded CPU or D3D11VA) implementing
+/// [`ironrdp_egfx::decode::H264Decoder`].
+#[cfg(windows)]
+pub struct FfmpegH264Decoder {
+    ctx: std::ptr::NonNull<ffmpeg_ffi::FfmpegH264Ctx>,
+    hw_d3d11: bool,
+}
+
+#[cfg(windows)]
+// SAFETY: `FfmpegH264Ctx` is exclusively owned by this `FfmpegH264Decoder` instance
+// and never shared across threads concurrently (`H264Decoder` requires `Send`, not `Sync`).
+unsafe impl Send for FfmpegH264Decoder {}
+
+#[cfg(windows)]
+impl FfmpegH264Decoder {
+    pub fn new(prefer_hw_d3d11: bool, d3d11_device: Option<*mut std::ffi::c_void>) -> Option<Self> {
+        let dev_ptr = d3d11_device.unwrap_or(std::ptr::null_mut());
+        let hw_d3d11 = prefer_hw_d3d11 && !dev_ptr.is_null();
+        let raw = unsafe {
+            ffmpeg_ffi::ffmpeg_h264_create(i32::from(prefer_hw_d3d11), dev_ptr)
+        };
+        std::ptr::NonNull::new(raw).map(|ctx| Self { ctx, hw_d3d11 })
+    }
+
+    fn decode_raw(&mut self, data: &[u8]) -> DecoderResult<ffmpeg_ffi::FfmpegDecodedFrame> {
+        let len = i32::try_from(data.len())
+            .map_err(|_| DecoderError::msg("H.264 packet exceeds i32::MAX"))?;
+        if len <= 0 {
+            return Err(DecoderError::msg("empty H.264 packet"));
+        }
+        let mut out = ffmpeg_ffi::FfmpegDecodedFrame {
+            width: 0,
+            height: 0,
+            format: 0,
+            data: [std::ptr::null(); 3],
+            linesize: [0; 3],
+        };
+        let rc = unsafe {
+            ffmpeg_ffi::ffmpeg_h264_decode_yuv(self.ctx.as_ptr(), data.as_ptr(), len, &mut out)
+        };
+        if rc != 0 {
+            return Err(DecoderError::msg(format!(
+                "ffmpeg_h264_decode_yuv returned {rc}"
+            )));
+        }
+        if out.width <= 0 || out.height <= 0 {
+            return Err(DecoderError::msg("ffmpeg decoded zero-dimension frame"));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FfmpegH264Decoder {
+    fn drop(&mut self) {
+        unsafe { ffmpeg_ffi::ffmpeg_h264_destroy(self.ctx.as_ptr()) };
+    }
+}
+
+#[cfg(windows)]
+impl H264Decoder for FfmpegH264Decoder {
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let frame = self.decode_raw(data)?;
+        let width = u32::try_from(frame.width)
+            .map_err(|_| DecoderError::msg("invalid decoded width"))?;
+        let height = u32::try_from(frame.height)
+            .map_err(|_| DecoderError::msg("invalid decoded height"))?;
+        let rgba_stride = width.saturating_mul(4);
+        let total_bytes = (rgba_stride as usize).saturating_mul(height as usize);
+        let mut rgba = vec![0u8; total_bytes];
+
+        match frame.format {
+            0 => {
+                // YUV420P
+                let y_stride = usize::try_from(frame.linesize[0])
+                    .map_err(|_| DecoderError::msg("negative Y stride"))?;
+                let u_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative U stride"))?;
+                let v_stride = usize::try_from(frame.linesize[2])
+                    .map_err(|_| DecoderError::msg("negative V stride"))?;
+                let chroma_h = (height as usize).div_ceil(2);
+                let y_len = y_stride.saturating_mul(height as usize);
+                let u_len = u_stride.saturating_mul(chroma_h);
+                let v_len = v_stride.saturating_mul(chroma_h);
+                if frame.data[0].is_null() || frame.data[1].is_null() || frame.data[2].is_null() {
+                    return Err(DecoderError::msg("null YUV420P plane pointer"));
+                }
+                let (y_plane, u_plane, v_plane) = unsafe {
+                    (
+                        std::slice::from_raw_parts(frame.data[0], y_len),
+                        std::slice::from_raw_parts(frame.data[1], u_len),
+                        std::slice::from_raw_parts(frame.data[2], v_len),
+                    )
+                };
+                let planar = yuvutils_rs::YuvPlanarImage {
+                    y_plane,
+                    y_stride: y_stride as u32,
+                    u_plane,
+                    u_stride: u_stride as u32,
+                    v_plane,
+                    v_stride: v_stride as u32,
+                    width,
+                    height,
+                };
+                yuvutils_rs::yuv420_to_rgba(
+                    &planar,
+                    &mut rgba,
+                    rgba_stride,
+                    yuvutils_rs::YuvRange::Full,
+                    yuvutils_rs::YuvStandardMatrix::Bt709,
+                )
+                .map_err(|e| DecoderError::msg(format!("yuv420_to_rgba failed: {e:?}")))?;
+            }
+            1 => {
+                // NV12
+                let y_stride = usize::try_from(frame.linesize[0])
+                    .map_err(|_| DecoderError::msg("negative Y stride"))?;
+                let uv_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative UV stride"))?;
+                let chroma_h = (height as usize).div_ceil(2);
+                let y_len = y_stride.saturating_mul(height as usize);
+                let uv_len = uv_stride.saturating_mul(chroma_h);
+                if frame.data[0].is_null() || frame.data[1].is_null() {
+                    return Err(DecoderError::msg("null NV12 plane pointer"));
+                }
+                let (y_plane, uv_plane) = unsafe {
+                    (
+                        std::slice::from_raw_parts(frame.data[0], y_len),
+                        std::slice::from_raw_parts(frame.data[1], uv_len),
+                    )
+                };
+                let bi_planar = yuvutils_rs::YuvBiPlanarImage {
+                    y_plane,
+                    y_stride: y_stride as u32,
+                    uv_plane,
+                    uv_stride: uv_stride as u32,
+                    width,
+                    height,
+                };
+                yuvutils_rs::yuv_nv12_to_rgba(
+                    &bi_planar,
+                    &mut rgba,
+                    rgba_stride,
+                    yuvutils_rs::YuvRange::Full,
+                    yuvutils_rs::YuvStandardMatrix::Bt709,
+                    yuvutils_rs::YuvConversionMode::Balanced,
+                )
+                .map_err(|e| DecoderError::msg(format!("yuv_nv12_to_rgba failed: {e:?}")))?;
+            }
+            other => {
+                return Err(DecoderError::msg(format!("unsupported pixel format {other}")));
+            }
+        }
+
+        Ok(DecodedFrame::new(rgba, width, height))
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let frame = self.decode_raw(data)?;
+        let width_u16 = u16::try_from(frame.width)
+            .map_err(|_| DecoderError::msg("decoded width exceeds u16::MAX"))?;
+        let height_u16 = u16::try_from(frame.height)
+            .map_err(|_| DecoderError::msg("decoded height exceeds u16::MAX"))?;
+        let w = usize::from(width_u16);
+        let h = usize::from(height_u16);
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+
+        let y_stride = usize::try_from(frame.linesize[0])
+            .map_err(|_| DecoderError::msg("negative Y stride"))?;
+        if frame.data[0].is_null() || y_stride < w {
+            return Err(DecoderError::msg("invalid Y plane"));
+        }
+        let y_src = unsafe {
+            std::slice::from_raw_parts(frame.data[0], y_stride.saturating_mul(h))
+        };
+        let mut y = Vec::with_capacity(w.saturating_mul(h));
+        for row in 0..h {
+            let off = row.saturating_mul(y_stride);
+            y.extend_from_slice(&y_src[off..off + w]);
+        }
+
+        let mut u = Vec::with_capacity(cw.saturating_mul(ch));
+        let mut v = Vec::with_capacity(cw.saturating_mul(ch));
+
+        match frame.format {
+            0 => {
+                // YUV420P
+                let u_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative U stride"))?;
+                let v_stride = usize::try_from(frame.linesize[2])
+                    .map_err(|_| DecoderError::msg("negative V stride"))?;
+                if frame.data[1].is_null()
+                    || frame.data[2].is_null()
+                    || u_stride < cw
+                    || v_stride < cw
+                {
+                    return Err(DecoderError::msg("invalid U/V planes"));
+                }
+                let u_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[1], u_stride.saturating_mul(ch))
+                };
+                let v_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[2], v_stride.saturating_mul(ch))
+                };
+                for row in 0..ch {
+                    let u_off = row.saturating_mul(u_stride);
+                    let v_off = row.saturating_mul(v_stride);
+                    u.extend_from_slice(&u_src[u_off..u_off + cw]);
+                    v.extend_from_slice(&v_src[v_off..v_off + cw]);
+                }
+            }
+            1 => {
+                // NV12 -> de-interleave UV
+                let uv_stride = usize::try_from(frame.linesize[1])
+                    .map_err(|_| DecoderError::msg("negative UV stride"))?;
+                if frame.data[1].is_null() || uv_stride < cw.saturating_mul(2) {
+                    return Err(DecoderError::msg("invalid NV12 UV plane"));
+                }
+                let uv_src = unsafe {
+                    std::slice::from_raw_parts(frame.data[1], uv_stride.saturating_mul(ch))
+                };
+                for row in 0..ch {
+                    let off = row.saturating_mul(uv_stride);
+                    for pair in uv_src[off..off + cw * 2].chunks_exact(2) {
+                        u.push(pair[0]);
+                        v.push(pair[1]);
+                    }
+                }
+            }
+            other => {
+                return Err(DecoderError::msg(format!("unsupported pixel format {other}")));
+            }
+        }
+
+        Yuv420Frame::new(width_u16, height_u16, y, w, u, v, cw)
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        *out = self.decode_yuv420(data)?;
+        Ok(())
+    }
+
+    fn decode_gpu(&mut self, data: &[u8]) -> Option<DecoderResult<GpuTextureFrame>> {
+        if !self.hw_d3d11 {
+            return None;
+        }
+        let len = match i32::try_from(data.len()) {
+            Ok(l) if l > 0 => l,
+            _ => return Some(Err(DecoderError::msg("invalid H.264 packet length for D3D11VA"))),
+        };
+        let mut out = ffmpeg_ffi::FfmpegD3d11Frame {
+            width: 0,
+            height: 0,
+            subresource_index: 0,
+            texture_ptr: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            ffmpeg_ffi::ffmpeg_h264_decode_d3d11(
+                self.ctx.as_ptr(),
+                data.as_ptr(),
+                len,
+                &mut out,
+            )
+        };
+        if rc == 1 {
+            return None;
+        }
+        if rc < 0 || out.texture_ptr.is_null() || out.width <= 0 || out.height <= 0 {
+            return Some(Err(DecoderError::msg(format!(
+                "ffmpeg_h264_decode_d3d11 failed ({rc})"
+            ))));
+        }
+
+        let texture_ptr = out.texture_ptr as usize;
+        // SAFETY: `ffmpeg_h264_decode_d3d11` called `ID3D11Texture2D_AddRef` on `out.texture_ptr`,
+        // transferring one owned COM reference to `ComTextureGuard`.
+        let com_tex = unsafe {
+            <windows::Win32::Graphics::Direct3D11::ID3D11Texture2D as windows::core::Interface>::from_raw(
+                out.texture_ptr,
+            )
+        };
+        let guard: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+            std::sync::Arc::new(ComTextureGuard(com_tex));
+
+        Some(Ok(GpuTextureFrame {
+            width: out.width as u32,
+            height: out.height as u32,
+            subresource_index: out.subresource_index,
+            texture_ptr,
+            release_guard: Some(guard),
+        }))
+    }
+
+    fn reset(&mut self) {
+        unsafe { ffmpeg_ffi::ffmpeg_h264_reset(self.ctx.as_ptr()) };
+    }
+}
+
+/// Decoder backend kind reported to `EgfxState` telemetry (`0 = None`, `1 = FFmpeg`, `2 = MediaFoundation`).
+pub const DECODER_KIND_NONE: u8 = 0;
+pub const DECODER_KIND_FFMPEG: u8 = 1;
+pub const DECODER_KIND_MEDIA_FOUNDATION: u8 = 2;
+
+/// Creates the default platform H.264 decoder for [`ironrdp_egfx::GraphicsPipelineClient`]
+/// along with its decoder kind tag (`DECODER_KIND_*`).
+///
+/// On Windows, prefers [`FfmpegH264Decoder`] (FFmpeg 9.1 low-latency slice-threaded H.264)
+/// and falls back to [`ironrdp_egfx_native::MediaFoundationH264Decoder`] if unavailable.
+#[cfg(windows)]
+pub fn create_egfx_h264_decoder_with_kind(
+    d3d11_device: Option<*mut std::ffi::c_void>,
+) -> (Option<Box<dyn H264Decoder>>, u8) {
+    let prefer_hw = d3d11_device.is_some();
+    if let Some(decoder) = FfmpegH264Decoder::new(prefer_hw, d3d11_device) {
+        info!(hw_d3d11 = prefer_hw, "Initialized FFmpeg 9.1 H.264 decoder for EGFX");
+        return (Some(Box::new(decoder)), DECODER_KIND_FFMPEG);
+    }
+
     match ironrdp_egfx_native::MediaFoundationH264Decoder::new(
         ironrdp_egfx_native::YuvMatrix::Bt709Full,
     ) {
         Ok(decoder) => {
-            info!("Initialized Windows Media Foundation H.264 decoder for EGFX");
-            Some(Box::new(decoder))
+            info!("Initialized Windows Media Foundation H.264 decoder for EGFX (FFmpeg fallback)");
+            (Some(Box::new(decoder)), DECODER_KIND_MEDIA_FOUNDATION)
         }
         Err(err) => {
             warn!(%err, "Failed to initialize Media Foundation H.264 decoder; falling back to non-H.264 codecs");
-            None
+            (None, DECODER_KIND_NONE)
         }
     }
+}
+
+#[cfg(not(windows))]
+pub fn create_egfx_h264_decoder_with_kind(
+    _d3d11_device: Option<*mut std::ffi::c_void>,
+) -> (Option<Box<dyn H264Decoder>>, u8) {
+    (None, DECODER_KIND_NONE)
+}
+
+/// Creates the default platform H.264 decoder for [`ironrdp_egfx::GraphicsPipelineClient`].
+pub fn create_egfx_h264_decoder() -> Option<Box<dyn H264Decoder>> {
+    create_egfx_h264_decoder_with_kind(None).0
 }
 
 #[cfg(not(windows))]
@@ -192,7 +582,7 @@ impl VideoDecoderHook for D3d11VaDecoderHook {
             width,
             height,
             stride: width.saturating_mul(4),
-            data: Arc::from(bgra),
+            data: FrameBytes::from(bgra),
             dirty_rects,
         }))
     }
@@ -282,5 +672,17 @@ mod tests {
         hook.attach_d3d11_device(None).unwrap();
         assert!(!hook.is_hardware_accelerated());
         assert!(!hook.has_video_device());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_h264_decoder_initializes_and_handles_invalid_input() {
+        let mut decoder =
+            FfmpegH264Decoder::new(false, None).expect("FFmpeg 9.1 H.264 decoder should init");
+        assert!(decoder.supports_yuv420());
+        assert!(decoder.decode(&[]).is_err());
+        assert!(decoder.decode(&[0x00, 0x00, 0x01, 0xFF]).is_err());
+        assert!(decoder.decode_yuv420(&[]).is_err());
+        decoder.reset();
     }
 }

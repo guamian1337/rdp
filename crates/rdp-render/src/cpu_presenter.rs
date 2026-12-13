@@ -128,14 +128,6 @@ impl DibBacking {
     }
 }
 
-#[inline]
-fn copy_bgra_opaque_row(dst: &mut [u8], src: &[u8]) {
-    debug_assert_eq!(dst.len(), src.len());
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) | 0xFF00_0000;
-        d.copy_from_slice(&px.to_le_bytes());
-    }
-}
 
 /// Pure-CPU GDI presenter with zero GPU/D3D11 dependencies.
 ///
@@ -303,10 +295,8 @@ impl CpuPresenter {
                             )));
                         }
                         let fb = self.framebuffer_mut();
-                        copy_bgra_opaque_row(
-                            &mut fb[dst_off..dst_off + copy_bytes],
-                            &data[src_off..src_off + copy_bytes],
-                        );
+                        fb[dst_off..dst_off + copy_bytes]
+                            .copy_from_slice(&data[src_off..src_off + copy_bytes]);
                     }
                 }
 
@@ -361,10 +351,8 @@ impl CpuPresenter {
                             )));
                         }
                         let fb = self.framebuffer_mut();
-                        copy_bgra_opaque_row(
-                            &mut fb[dst_off..dst_off + copy_bytes],
-                            &patch.data[src_off..src_off + copy_bytes],
-                        );
+                        fb[dst_off..dst_off + copy_bytes]
+                            .copy_from_slice(&patch.data[src_off..src_off + copy_bytes]);
                     }
                     updated.push(r);
                 }
@@ -619,10 +607,8 @@ impl CpuPresenter {
         for row in 0..th as usize {
             let s_off = row * row_bytes;
             let d_off = (ty0 as usize + row) * dst_stride + (tx0 as usize) * 4;
-            copy_bgra_opaque_row(
-                &mut dst_slice[d_off..d_off + row_bytes],
-                &self.scale_scratch[s_off..s_off + row_bytes],
-            );
+            dst_slice[d_off..d_off + row_bytes]
+                .copy_from_slice(&self.scale_scratch[s_off..s_off + row_bytes]);
         }
         let _ = dst_h;
         Ok(())

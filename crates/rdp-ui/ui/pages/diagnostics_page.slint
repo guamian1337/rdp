@@ -79,6 +79,8 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <string> process-cpu-text: "0.0%";
     in property <string> process-mem-text: "0 MB";
     in property <string> frames-summary-text: "0 presented / 0 dropped";
+    in property <string> codec-stats-text: "等待编码";
+    in property <string> decoder-badge-text: "SW Decode";
 
     in property <[LogEntryItem]> logs;
     in property <string> log-file-path: "";
@@ -137,7 +139,7 @@ export component DiagnosticsPage inherits VerticalLayout {
             label: "协议与视频解码";
             value: root.egfx-active ? "EGFX H.264" : "FastPath";
             subtext: root.resolution-text + " · " + root.bandwidth-text;
-            badge-text: root.hw-decode-active ? "D3D11VA HW" : "CPU SW";
+            badge-text: root.decoder-badge-text;
             badge-tone: root.hw-decode-active ? "success" : "neutral";
         }
 
@@ -175,6 +177,12 @@ export component DiagnosticsPage inherits VerticalLayout {
                 spacing: 2px;
                 Text { text: "累计呈现统计"; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; }
                 Text { text: root.frames-summary-text; font-family: Theme.font-mono; font-size: 12.5px; color: Theme.text-primary; }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "EGFX 编解码统计"; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; }
+                Text { text: root.codec-stats-text; font-family: Theme.font-mono; font-size: 12.5px; color: Theme.text-primary; }
             }
         }
     }

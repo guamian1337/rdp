@@ -113,6 +113,14 @@ pub struct SessionMetrics {
     pub gpu_name: String,
     pub frames_presented: u64,
     pub frames_dropped: u64,
+    #[serde(default)]
+    pub h264_updates: u64,
+    #[serde(default)]
+    pub bitmap_updates: u64,
+    #[serde(default)]
+    pub last_codec: String,
+    #[serde(default)]
+    pub decoder_name: String,
 }
 
 /// Commands sent from the UI/app coordinator to `rdp-client`.

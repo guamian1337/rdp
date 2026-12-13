@@ -348,17 +348,26 @@ impl WorkbenchUi {
 
     /// Updates live telemetry values from `rdp_core::SessionMetrics`.
     pub fn update_metrics(&self, metrics: &SessionMetrics) {
-        self.window
-            .set_fps_text(format!("{:.1}", metrics.fps).into());
-        self.window
-            .set_present_ms_text(format!("{:.2} ms", metrics.present_time_ms).into());
-        self.window.set_egfx_active(metrics.egfx_active);
-        self.window.set_hw_decode_active(metrics.hw_decode_active);
+        let fps = format!("{:.1}", metrics.fps);
+        if self.window.get_fps_text().as_str() != fps {
+            self.window.set_fps_text(fps.into());
+        }
+        let present_ms = format!("{:.2} ms", metrics.present_time_ms);
+        if self.window.get_present_ms_text().as_str() != present_ms {
+            self.window.set_present_ms_text(present_ms.into());
+        }
+        if self.window.get_egfx_active() != metrics.egfx_active {
+            self.window.set_egfx_active(metrics.egfx_active);
+        }
+        if self.window.get_hw_decode_active() != metrics.hw_decode_active {
+            self.window.set_hw_decode_active(metrics.hw_decode_active);
+        }
 
         if metrics.remote_width > 0 && metrics.remote_height > 0 {
-            self.window.set_resolution_text(
-                format!("{}×{}", metrics.remote_width, metrics.remote_height).into(),
-            );
+            let res = format!("{}×{}", metrics.remote_width, metrics.remote_height);
+            if self.window.get_resolution_text().as_str() != res {
+                self.window.set_resolution_text(res.into());
+            }
         }
 
         let bw = if metrics.bandwidth_kbps >= 1024.0 {
@@ -366,35 +375,91 @@ impl WorkbenchUi {
         } else {
             format!("{:.0} kbps", metrics.bandwidth_kbps)
         };
-        self.window.set_bandwidth_text(bw.into());
+        if self.window.get_bandwidth_text().as_str() != bw {
+            self.window.set_bandwidth_text(bw.into());
+        }
 
-        if !metrics.gpu_name.is_empty() {
+        if !metrics.gpu_name.is_empty()
+            && self.window.get_gpu_adapter_name().as_str() != metrics.gpu_name
+        {
             self.window
                 .set_gpu_adapter_name(metrics.gpu_name.clone().into());
         }
 
         let is_gpu = metrics.active_backend == ActiveRenderBackend::D3d11;
-        self.window.set_active_backend_is_gpu(is_gpu);
-        self.window.set_frames_summary_text(
-            format!(
-                "{} presented / {} dropped",
-                metrics.frames_presented, metrics.frames_dropped
-            )
-            .into(),
+        if self.window.get_active_backend_is_gpu() != is_gpu {
+            self.window.set_active_backend_is_gpu(is_gpu);
+        }
+        let frames_summary = format!(
+            "{} presented / {} dropped",
+            metrics.frames_presented, metrics.frames_dropped
         );
+        if self.window.get_frames_summary_text().as_str() != frames_summary {
+            self.window.set_frames_summary_text(frames_summary.into());
+        }
+
+        let dec_short = match metrics.decoder_name.as_str() {
+            "" | "None" => "",
+            "MediaFoundation" => "MF",
+            other => other,
+        };
+        let decoder_badge = if dec_short.is_empty() {
+            if metrics.hw_decode_active {
+                "D3D11VA HW".to_string()
+            } else {
+                "SW Decode".to_string()
+            }
+        } else {
+            format!(
+                "{dec_short} · {}",
+                if metrics.hw_decode_active { "HW" } else { "SW" }
+            )
+        };
+        if self.window.get_decoder_badge_text().as_str() != decoder_badge {
+            self.window.set_decoder_badge_text(decoder_badge.into());
+        }
+
+        let dec_full = if metrics.decoder_name.is_empty() || metrics.decoder_name == "None" {
+            "No Decoder"
+        } else {
+            metrics.decoder_name.as_str()
+        };
+        let codec_stats = if !metrics.egfx_active && metrics.last_codec.is_empty() {
+            format!("{dec_full} · FastPath / 未启用 EGFX")
+        } else {
+            let codec_name = if metrics.last_codec.is_empty() {
+                "EGFX"
+            } else {
+                metrics.last_codec.as_str()
+            };
+            format!(
+                "{dec_full} · {codec_name} · H.264 {} / Bitmap {}",
+                metrics.h264_updates, metrics.bitmap_updates
+            )
+        };
+        if self.window.get_codec_stats_text().as_str() != codec_stats {
+            self.window.set_codec_stats_text(codec_stats.into());
+        }
     }
 
     /// Updates per-frame presentation statistics (dirty rect count, surface kind, latency).
     pub fn update_present_stats(&self, stats: &PresentStats, surface_kind: FrameSurfaceKind) {
-        self.window
-            .set_dirty_rect_count(stats.dirty_rect_count as i32);
-        self.window
-            .set_surface_kind_text(models::surface_kind_label(surface_kind).into());
-        self.window.set_present_ms_text(
-            format!("{:.2} ms", stats.present_time_us as f32 / 1000.0).into(),
-        );
-        self.window
-            .set_active_backend_is_gpu(stats.backend == ActiveRenderBackend::D3d11);
+        let dirty_count = stats.dirty_rect_count as i32;
+        if self.window.get_dirty_rect_count() != dirty_count {
+            self.window.set_dirty_rect_count(dirty_count);
+        }
+        let kind_label = models::surface_kind_label(surface_kind);
+        if self.window.get_surface_kind_text().as_str() != kind_label {
+            self.window.set_surface_kind_text(kind_label.into());
+        }
+        let present_ms = format!("{:.2} ms", stats.present_time_us as f32 / 1000.0);
+        if self.window.get_present_ms_text().as_str() != present_ms {
+            self.window.set_present_ms_text(present_ms.into());
+        }
+        let is_gpu = stats.backend == ActiveRenderBackend::D3d11;
+        if self.window.get_active_backend_is_gpu() != is_gpu {
+            self.window.set_active_backend_is_gpu(is_gpu);
+        }
     }
 
     /// Updates the selected DXGI GPU adapter metadata and active render backend badge.
@@ -438,10 +503,14 @@ impl WorkbenchUi {
 
     /// Updates process CPU (%) and memory (MB) readings displayed in Diagnostics & Status Bar.
     pub fn update_process_stats(&self, cpu_percent: f32, memory_mb: f32) {
-        self.window
-            .set_process_cpu_text(format!("{:.1}%", cpu_percent.max(0.0)).into());
-        self.window
-            .set_process_mem_text(format!("{:.0} MB", memory_mb.max(0.0)).into());
+        let cpu = format!("{:.1}%", cpu_percent.max(0.0));
+        if self.window.get_process_cpu_text().as_str() != cpu {
+            self.window.set_process_cpu_text(cpu.into());
+        }
+        let mem = format!("{:.0} MB", memory_mb.max(0.0));
+        if self.window.get_process_mem_text().as_str() != mem {
+            self.window.set_process_mem_text(mem.into());
+        }
     }
 
     /// Appends a log line to the Diagnostics event log stream (capped at 300 entries).
