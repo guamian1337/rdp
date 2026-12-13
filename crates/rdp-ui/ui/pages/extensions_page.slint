@@ -1,0 +1,300 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ExtensionToolItem } from "../models.slint";
+import { VectorIcon } from "../components/icon.slint";
+import { FluentButton } from "../components/button.slint";
+import { TagPill } from "../components/badge.slint";
+import { FluentToggle } from "../components/toggle.slint";
+import { SurfaceCard } from "../components/card.slint";
+
+export component ExtensionsPage inherits VerticalLayout {
+    in property <[ExtensionToolItem]> tools;
+    in-out property <string> active-category: "全部";
+    in-out property <string> selected-tool-id: "";
+    in property <string> selected-tool-title: "";
+    in property <string> selected-tool-description: "";
+    in property <string> selected-tool-category: "";
+    in property <string> selected-tool-version: "";
+    in property <string> selected-tool-status: "";
+
+    callback category-changed(string);
+    callback tool-selected(string);
+    callback tool-toggled(string, bool);
+    callback tool-activated(string);
+
+    padding: 20px;
+    spacing: 16px;
+
+    // Header
+    HorizontalLayout {
+        alignment: space-between;
+
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: "扩展工具箱";
+                font-family: Theme.font-ui;
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "非 RDP 独立功能模块宿主 · 基于 ModuleDescriptor 动态注册 · 与远程桌面渲染完全解耦";
+                font-family: Theme.font-ui;
+                font-size: 12.5px;
+                color: Theme.text-muted;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            TagPill {
+                text: "requires_native_viewport = false";
+                tone: "accent";
+                mono: true;
+            }
+        }
+    }
+
+    // Category filter pills
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        for cat in ["全部", "系统工具", "网络运维", "效率工具", "自定义模块"]: Rectangle {
+            height: 28px;
+            border-radius: Theme.radius-pill;
+            background: root.active-category == cat ? Theme.accent-soft
+                : cta.has-hover ? Theme.bg-surface-hover
+                : Theme.bg-surface;
+            border-width: 1px;
+            border-color: root.active-category == cat ? Theme.accent-border : Theme.border-subtle;
+
+            cta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.active-category = cat;
+                    root.category-changed(cat);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                Text {
+                    text: cat;
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    font-weight: root.active-category == cat ? 600 : 400;
+                    color: root.active-category == cat ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // Split view: Tool cards + Detail / Workspace Preview
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: 16px;
+
+        // Tool list
+        SurfaceCard {
+            horizontal-stretch: 3;
+            title: "已注册扩展模块";
+            subtitle: "通过 Rust API WorkbenchUi::register_module / register_extension_tool 注入";
+            card-padding: 12px;
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    for tool in root.tools: Rectangle {
+                        height: 86px;
+                        border-radius: Theme.radius-md;
+                        background: tool.id == root.selected-tool-id ? Theme.accent-soft
+                            : tta.has-hover ? Theme.bg-surface-hover
+                            : Theme.bg-surface-elevated;
+                        border-width: 1px;
+                        border-color: tool.id == root.selected-tool-id ? Theme.accent-border : Theme.border-subtle;
+
+                        tta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-tool-id = tool.id;
+                                root.tool-selected(tool.id);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                horizontal-stretch: 1;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.bg-surface;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+
+                                        VectorIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: tool.icon;
+                                            icon-size: 18px;
+                                            icon-color: tool.enabled ? Theme.accent : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: tool.title;
+                                            font-family: Theme.font-ui;
+                                            font-size: 13.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                        }
+                                        TagPill {
+                                            text: tool.category;
+                                            tone: "neutral";
+                                        }
+                                        if tool.badge != "": TagPill {
+                                            text: tool.badge;
+                                            tone: "accent";
+                                            mono: true;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: tool.subtitle;
+                                        font-family: Theme.font-ui;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: end;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    FluentToggle {
+                                        checked: tool.enabled;
+                                        toggled(val) => { root.tool-toggled(tool.id, val); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    FluentButton {
+                                        label: "打开";
+                                        variant: "secondary";
+                                        compact: true;
+                                        enabled: tool.enabled;
+                                        clicked => { root.tool-activated(tool.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right: Selected Module Detail & Extension Host Info
+        SurfaceCard {
+            horizontal-stretch: 2;
+            title: root.selected-tool-title != "" ? root.selected-tool-title : "模块详情";
+            subtitle: root.selected-tool-id != "" ? ("Module ID: " + root.selected-tool-id + " · v" + root.selected-tool-version) : "在左侧选择一个扩展模块查看详情";
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 14px;
+                alignment: start;
+
+                if root.selected-tool-id != "": VerticalLayout {
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        TagPill { text: root.selected-tool-category; tone: "neutral"; }
+                        TagPill { text: root.selected-tool-status; tone: "success"; }
+                    }
+
+                    Text {
+                        text: root.selected-tool-description;
+                        font-family: Theme.font-ui;
+                        font-size: 13px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-surface-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "Airspace 安全隔离保证";
+                                font-family: Theme.font-ui;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "切换到任意非 RDP 扩展模块时，工作台自动隐藏原生 Win32 RDP 子窗口，确保 Slint 纯 CPU 界面完整无遮挡。";
+                                font-family: Theme.font-ui;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    FluentButton {
+                        label: "激活此模块工作区";
+                        icon: "grid";
+                        variant: "primary";
+                        clicked => { root.tool-activated(root.selected-tool-id); }
+                    }
+                }
+
+                if root.selected-tool-id == "": Text {
+                    text: "此页面为未来非 RDP 扩展模块预留标准宿主槽位。任意新功能只需注册 ModuleDescriptor，即可自动出现在左侧导航栏或工具箱卡片中。";
+                    font-family: Theme.font-ui;
+                    font-size: 12.5px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

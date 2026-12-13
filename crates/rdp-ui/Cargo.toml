@@ -1,0 +1,15 @@
+[package]
+name = "rdp-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rdp-core.workspace = true
+slint.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

@@ -1,0 +1,786 @@
+import { Theme } from "theme.slint";
+import { NavModuleItem, ProfileItem, ExtensionToolItem, LogEntryItem, SessionTabItem } from "models.slint";
+import { VectorIcon } from "components/icon.slint";
+import { RemoteDesktopPage } from "pages/remote_desktop_page.slint";
+import { ProfilesPage } from "pages/profiles_page.slint";
+import { ExtensionsPage } from "pages/extensions_page.slint";
+import { DiagnosticsPage } from "pages/diagnostics_page.slint";
+import { SettingsPage } from "pages/settings_page.slint";
+import { CustomModulePage } from "pages/custom_module_page.slint";
+
+export { Theme, NavModuleItem, ProfileItem, ExtensionToolItem, LogEntryItem, SessionTabItem }
+
+component RailNavItem inherits Rectangle {
+    in property <string> icon: "monitor";
+    in property <string> label: "";
+    in property <string> badge: "";
+    in property <bool> active: false;
+    in property <bool> collapsed: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-sm;
+    background: active ? Theme.accent-soft
+        : ta.pressed ? Theme.bg-surface-active
+        : ta.has-hover ? Theme.bg-surface-hover
+        : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    // Active left accent pill
+    if active: Rectangle {
+        x: 2px;
+        y: 9px;
+        width: 3px;
+        height: 20px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: collapsed ? 0px : 12px;
+        padding-right: collapsed ? 0px : 10px;
+        spacing: 10px;
+        alignment: collapsed ? center : space-between;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: collapsed ? center : start;
+
+            VerticalLayout {
+                alignment: center;
+                VectorIcon {
+                    name: root.icon;
+                    icon-size: 16px;
+                    icon-color: active ? Theme.accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                }
+            }
+
+            if !collapsed: Text {
+                text: root.label;
+                font-family: Theme.font-ui;
+                font-size: 13px;
+                font-weight: active ? 600 : 400;
+                color: active ? Theme.text-primary : Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if !collapsed && badge != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.bg-surface-elevated;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    alignment: center;
+                    Text {
+                        text: root.badge;
+                        font-family: Theme.font-mono;
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Nexus Workbench · Remote Desktop";
+    min-width: 960px;
+    min-height: 620px;
+    preferred-width: 1320px;
+    preferred-height: 820px;
+    background: Theme.bg-canvas;
+
+    // =========================================================================
+    // Shell & Navigation State
+    // =========================================================================
+    in-out property <string> active-module-id: "remote-desktop";
+    in-out property <string> active-module-title: "远程桌面";
+    in-out property <bool> active-module-requires-viewport: true;
+    in-out property <bool> rail-collapsed: false;
+    in-out property <bool> modal-open: false;
+    in-out property <bool> fullscreen: false;
+    in-out property <bool> dark-theme: true;
+
+    // Custom modules registered dynamically via ModuleDescriptor (top-level rail items)
+    in property <[NavModuleItem]> custom-rail-modules: [];
+    in property <string> active-custom-title: "";
+    in property <string> active-custom-subtitle: "";
+    in property <string> active-custom-description: "";
+    in property <string> active-custom-icon: "grid";
+    in property <string> active-custom-status: "已就绪";
+
+    // =========================================================================
+    // RDP Session State & Controls
+    // =========================================================================
+    // 0=Disconnected, 1=Connecting, 2=Authenticating, 3=Connected, 4=Reconnecting, 5=Failed
+    in-out property <int> session-status: 0;
+    in-out property <string> session-status-text: "未连接";
+    in-out property <string> active-host-label: "127.0.0.1:3389";
+    in-out property <string> last-error: "";
+
+    in-out property <string> qc-host: "127.0.0.1";
+    in-out property <string> qc-port: "3389";
+    in-out property <string> qc-username: "bgi";
+    in-out property <string> qc-password: "123456";
+    in-out property <bool> qc-enable-egfx: true;
+    in-out property <bool> qc-prefer-hw-decode: true;
+
+    in-out property <int> scale-mode: 1;
+    in-out property <int> resolution-mode: 1;
+    in-out property <int> render-backend: 0;
+    in-out property <bool> show-telemetry-strip: false;
+    in property <[SessionTabItem]> session-tabs: [];
+    in-out property <string> active-session-id: "";
+    in-out property <bool> show-launcher: true;
+
+    // =========================================================================
+    // Telemetry & Diagnostics State
+    // =========================================================================
+    in-out property <string> active-backend-label: "D3D11 · iGPU";
+    in-out property <bool> active-backend-is-gpu: true;
+    in-out property <string> gpu-adapter-name: "等待初始化";
+    in-out property <bool> gpu-is-integrated: true;
+    in-out property <string> gpu-vram-text: "0 MB VRAM / 0 MB Shared";
+    in-out property <string> fps-text: "0.0";
+    in-out property <string> present-ms-text: "0.00 ms";
+    in-out property <int> dirty-rect-count: 0;
+    in-out property <string> surface-kind-text: "BGRA";
+    in-out property <bool> egfx-active: false;
+    in-out property <bool> hw-decode-active: false;
+    in-out property <string> resolution-text: "1920×1080";
+    in-out property <string> bandwidth-text: "0 kbps";
+    in-out property <string> process-cpu-text: "0.0%";
+    in-out property <string> process-mem-text: "0 MB";
+    in-out property <string> frames-summary-text: "0 presented / 0 dropped";
+
+    // =========================================================================
+    // Profiles, Extensions & Logs Models
+    // =========================================================================
+    in property <[ProfileItem]> profiles: [];
+    in-out property <string> profile-search-query: "";
+    in-out property <string> selected-profile-id: "local-test";
+    in-out property <string> edit-profile-id: "local-test";
+    in-out property <string> edit-profile-name: "本地测试 (127.0.0.1)";
+    in-out property <string> edit-profile-host: "127.0.0.1";
+    in-out property <string> edit-profile-port: "3389";
+    in-out property <string> edit-profile-username: "bgi";
+    in-out property <string> edit-profile-password: "123456";
+    in-out property <string> edit-profile-domain: "";
+    in-out property <string> edit-profile-width: "1920";
+    in-out property <string> edit-profile-height: "1080";
+    in-out property <bool> edit-profile-enable-egfx: true;
+    in-out property <bool> edit-profile-prefer-hw-decode: true;
+    in-out property <bool> edit-profile-accept-invalid-certs: true;
+    in-out property <int> edit-profile-scale-mode: 1;
+    in-out property <int> edit-profile-render-backend: 0;
+
+    in property <[ExtensionToolItem]> extension-tools: [];
+    in-out property <string> extension-category: "全部";
+    in-out property <string> selected-tool-id: "";
+    in-out property <string> selected-tool-title: "";
+    in-out property <string> selected-tool-description: "";
+    in-out property <string> selected-tool-category: "";
+    in-out property <string> selected-tool-version: "";
+    in-out property <string> selected-tool-status: "";
+
+    in property <[LogEntryItem]> logs: [];
+    in-out property <string> log-file-path: "";
+
+    // Settings state
+    in-out property <bool> prefer-igpu: true;
+    in-out property <bool> default-enable-egfx: true;
+    in-out property <bool> default-prefer-hw-decode: true;
+    in-out property <bool> default-accept-invalid-certs: true;
+    in-out property <int> default-resolution-preset: 2;
+
+    // =========================================================================
+    // Airspace Safety & Viewport Geometry Tracking
+    // =========================================================================
+    property <bool> is-session-active: session-status == 1 || session-status == 2 || session-status == 3 || session-status == 4;
+    out property <bool> effective-viewport-visible: active-module-requires-viewport && !modal-open && is-session-active && !show-launcher;
+
+    // Track logical viewport bounds exposed by RemoteDesktopPage
+    out property <length> tracked-vp-x: rdp_page.viewport-x;
+    out property <length> tracked-vp-y: rdp_page.viewport-y;
+    out property <length> tracked-vp-w: rdp_page.viewport-width;
+    out property <length> tracked-vp-h: rdp_page.viewport-height;
+
+    callback viewport-visibility-changed(bool);
+    callback viewport-geometry-changed(float, float, float, float);
+
+    // Core RDP callbacks
+    callback quick-connect-requested(string, string, string, string, bool, bool);
+    callback connect-profile-requested(string);
+    callback disconnect-requested();
+    callback send-ctrl-alt-del();
+    callback scale-mode-changed(int);
+    callback resolution-mode-changed(int);
+    callback backend-changed(int);
+    callback fullscreen-toggled(bool);
+    callback session-tab-selected(string);
+    callback session-tab-closed(string);
+    callback new-session-tab-requested();
+
+    // Module & Extension callbacks
+    callback module-selected(string);
+    callback custom-module-activated(string);
+    callback extension-category-changed(string);
+    callback extension-tool-selected(string);
+    callback extension-tool-toggled(string, bool);
+
+    // Profiles callbacks
+    callback profile-search-changed(string);
+    callback profile-selected(string);
+    callback profile-new-requested();
+    callback profile-save-requested(
+        string, string, string, string, string, string, string,
+        string, string, bool, bool, bool, int, int
+    );
+    callback profile-delete-requested(string);
+
+    // Diagnostics & Settings callbacks
+    callback clear-logs-requested();
+    callback open-log-dir-requested();
+    callback settings-changed();
+    callback theme-changed(bool);
+
+    function notify-viewport-geometry() {
+        root.viewport-geometry-changed(
+            root.tracked-vp-x / 1px,
+            root.tracked-vp-y / 1px,
+            root.tracked-vp-w / 1px,
+            root.tracked-vp-h / 1px
+        );
+    }
+
+    changed effective-viewport-visible => {
+        root.viewport-visibility-changed(root.effective-viewport-visible);
+        if root.effective-viewport-visible {
+            root.notify-viewport-geometry();
+        }
+    }
+
+    changed tracked-vp-x => { root.notify-viewport-geometry(); }
+    changed tracked-vp-y => { root.notify-viewport-geometry(); }
+    changed tracked-vp-w => { root.notify-viewport-geometry(); }
+    changed tracked-vp-h => { root.notify-viewport-geometry(); }
+
+    // =========================================================================
+    // Root Shell Layout: [Left Activity Rail | Main Content] + Bottom Status Bar
+    // =========================================================================
+    VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+            padding: 0px;
+
+            // =================================================================
+            // Left Activity Rail (Collapsible, hidden in fullscreen)
+            // =================================================================
+            if !root.fullscreen: Rectangle {
+                width: root.rail-collapsed ? 56px : 204px;
+                background: Theme.bg-rail;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    alignment: space-between;
+
+                    // Top Navigation Group
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        // Brand Header
+                        Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                padding-left: root.rail-collapsed ? 0px : 8px;
+                                spacing: 8px;
+                                alignment: root.rail-collapsed ? center : start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        background: Theme.accent;
+                                        VectorIcon {
+                                            x: 4px;
+                                            y: 4px;
+                                            name: "monitor";
+                                            icon-size: 16px;
+                                            icon-color: Theme.accent-fg;
+                                        }
+                                    }
+                                }
+
+                                if !root.rail-collapsed: VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "Nexus Desk";
+                                        font-family: Theme.font-ui;
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        Rectangle { height: 4px; background: transparent; }
+
+                        // Built-in primary modules
+                        RailNavItem {
+                            icon: "monitor";
+                            label: "远程桌面";
+                            badge: root.session-status == 3 ? "ON" : "";
+                            active: root.active-module-id == "remote-desktop";
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.active-module-id = "remote-desktop";
+                                root.active-module-title = "远程桌面";
+                                root.active-module-requires-viewport = true;
+                                root.module-selected("remote-desktop");
+                            }
+                        }
+
+                        RailNavItem {
+                            icon: "bookmark";
+                            label: "连接管理";
+                            active: root.active-module-id == "profiles";
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.active-module-id = "profiles";
+                                root.active-module-title = "连接管理";
+                                root.active-module-requires-viewport = false;
+                                root.module-selected("profiles");
+                            }
+                        }
+
+                        RailNavItem {
+                            icon: "grid";
+                            label: "扩展工具箱";
+                            active: root.active-module-id == "extensions";
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.active-module-id = "extensions";
+                                root.active-module-title = "扩展工具箱";
+                                root.active-module-requires-viewport = false;
+                                root.module-selected("extensions");
+                            }
+                        }
+
+                        // Dynamically registered top-level custom non-RDP modules
+                        if root.custom-rail-modules.length > 0: VerticalLayout {
+                            spacing: 4px;
+
+                            Rectangle { height: 6px; background: transparent; }
+                            if !root.rail-collapsed: HorizontalLayout {
+                                padding-left: 10px;
+                                Text {
+                                    text: "自定义扩展";
+                                    font-family: Theme.font-ui;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                }
+                            }
+
+                            for cm in root.custom-rail-modules: RailNavItem {
+                                icon: cm.icon;
+                                label: cm.title;
+                                badge: cm.badge;
+                                active: root.active-module-id == cm.id;
+                                collapsed: root.rail-collapsed;
+                                clicked => {
+                                    root.active-module-id = cm.id;
+                                    root.active-module-title = cm.title;
+                                    root.active-module-requires-viewport = cm.requires-native-viewport;
+                                    root.module-selected(cm.id);
+                                    root.custom-module-activated(cm.id);
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Navigation Group (Diagnostics, Settings, Theme Quick Toggle)
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        Rectangle { height: 2px; background: transparent; }
+
+                        RailNavItem {
+                            icon: "activity";
+                            label: "性能与诊断";
+                            active: root.active-module-id == "diagnostics";
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.active-module-id = "diagnostics";
+                                root.active-module-title = "性能与诊断";
+                                root.active-module-requires-viewport = false;
+                                root.module-selected("diagnostics");
+                            }
+                        }
+
+                        RailNavItem {
+                            icon: "sliders";
+                            label: "设置";
+                            active: root.active-module-id == "settings";
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.active-module-id = "settings";
+                                root.active-module-title = "设置";
+                                root.active-module-requires-viewport = false;
+                                root.module-selected("settings");
+                            }
+                        }
+
+                        RailNavItem {
+                            icon: Theme.dark ? "sun" : "moon";
+                            label: Theme.dark ? "切换浅色主题" : "切换深色主题";
+                            active: false;
+                            collapsed: root.rail-collapsed;
+                            clicked => {
+                                root.dark-theme = !root.dark-theme;
+                                Theme.dark = root.dark-theme;
+                                root.theme-changed(root.dark-theme);
+                            }
+                        }
+                    }
+                }
+
+                // Right hairline border
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    height: 100%;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // =================================================================
+            // Main Content Host
+            // =================================================================
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-canvas;
+                clip: true;
+
+                // Keep RemoteDesktopPage always instantiated so viewport geometry
+                // bindings stay reactive and zero-flicker when switching back.
+                rdp_page := RemoteDesktopPage {
+                    visible: root.active-module-id == "remote-desktop";
+                    width: 100%;
+                    height: 100%;
+
+                    session-status: root.session-status;
+                    session-status-text: root.session-status-text;
+                    active-host-label: root.active-host-label;
+                    last-error: root.last-error;
+
+                    qc-host <=> root.qc-host;
+                    qc-port <=> root.qc-port;
+                    qc-username <=> root.qc-username;
+                    qc-password <=> root.qc-password;
+                    qc-enable-egfx <=> root.qc-enable-egfx;
+                    qc-prefer-hw-decode <=> root.qc-prefer-hw-decode;
+
+                    session-tabs: root.session-tabs;
+                    active-session-id: root.active-session-id;
+                    show-launcher <=> root.show-launcher;
+
+                    scale-mode <=> root.scale-mode;
+                    resolution-mode <=> root.resolution-mode;
+                    render-backend <=> root.render-backend;
+                    fullscreen: root.fullscreen;
+                    show-telemetry-strip <=> root.show-telemetry-strip;
+                    rail-collapsed: root.rail-collapsed;
+
+                    active-backend-label: root.active-backend-label;
+                    active-backend-is-gpu: root.active-backend-is-gpu;
+                    gpu-short-name: root.gpu-adapter-name;
+                    fps-text: root.fps-text;
+                    present-ms-text: root.present-ms-text;
+                    resolution-text: root.resolution-text;
+                    surface-kind-text: root.surface-kind-text;
+                    bandwidth-text: root.bandwidth-text;
+                    egfx-active: root.egfx-active;
+                    hw-decode-active: root.hw-decode-active;
+                    dirty-rect-count: root.dirty-rect-count;
+                    profiles: root.profiles;
+
+                    quick-connect-requested(h, p, u, pw, egfx, hw) => {
+                        root.quick-connect-requested(h, p, u, pw, egfx, hw);
+                    }
+                    connect-profile-requested(id) => {
+                        root.connect-profile-requested(id);
+                    }
+                    disconnect-requested => { root.disconnect-requested(); }
+                    send-ctrl-alt-del => { root.send-ctrl-alt-del(); }
+                    scale-mode-changed(m) => { root.scale-mode-changed(m); }
+                    resolution-mode-changed(r) => { root.resolution-mode-changed(r); }
+                    backend-changed(b) => { root.backend-changed(b); }
+                    session-tab-selected(id) => { root.session-tab-selected(id); }
+                    session-tab-closed(id) => { root.session-tab-closed(id); }
+                    new-session-tab-requested => { root.new-session-tab-requested(); }
+                    toggle-fullscreen => {
+                        root.fullscreen = !root.fullscreen;
+                        root.fullscreen-toggled(root.fullscreen);
+                    }
+                    toggle-rail => {
+                        root.rail-collapsed = !root.rail-collapsed;
+                    }
+                }
+
+                if root.active-module-id == "profiles": ProfilesPage {
+                    width: 100%;
+                    height: 100%;
+                    profiles: root.profiles;
+                    search-query <=> root.profile-search-query;
+                    selected-profile-id <=> root.selected-profile-id;
+
+                    edit-id <=> root.edit-profile-id;
+                    edit-name <=> root.edit-profile-name;
+                    edit-host <=> root.edit-profile-host;
+                    edit-port <=> root.edit-profile-port;
+                    edit-username <=> root.edit-profile-username;
+                    edit-password <=> root.edit-profile-password;
+                    edit-domain <=> root.edit-profile-domain;
+                    edit-width <=> root.edit-profile-width;
+                    edit-height <=> root.edit-profile-height;
+                    edit-enable-egfx <=> root.edit-profile-enable-egfx;
+                    edit-prefer-hw-decode <=> root.edit-profile-prefer-hw-decode;
+                    edit-accept-invalid-certs <=> root.edit-profile-accept-invalid-certs;
+                    edit-scale-mode <=> root.edit-profile-scale-mode;
+                    edit-render-backend <=> root.edit-profile-render-backend;
+
+                    search-changed(q) => { root.profile-search-changed(q); }
+                    select-profile(id) => { root.profile-selected(id); }
+                    new-profile-requested => { root.profile-new-requested(); }
+                    save-profile-requested(id, name, host, port, user, pass, dom, w, h, egfx, hw, certs, sm, rb) => {
+                        root.profile-save-requested(id, name, host, port, user, pass, dom, w, h, egfx, hw, certs, sm, rb);
+                    }
+                    delete-profile-requested(id) => { root.profile-delete-requested(id); }
+                    connect-profile-requested(id) => { root.connect-profile-requested(id); }
+                }
+
+                if root.active-module-id == "extensions": ExtensionsPage {
+                    width: 100%;
+                    height: 100%;
+                    tools: root.extension-tools;
+                    active-category <=> root.extension-category;
+                    selected-tool-id <=> root.selected-tool-id;
+                    selected-tool-title: root.selected-tool-title;
+                    selected-tool-description: root.selected-tool-description;
+                    selected-tool-category: root.selected-tool-category;
+                    selected-tool-version: root.selected-tool-version;
+                    selected-tool-status: root.selected-tool-status;
+
+                    category-changed(c) => { root.extension-category-changed(c); }
+                    tool-selected(id) => { root.extension-tool-selected(id); }
+                    tool-toggled(id, en) => { root.extension-tool-toggled(id, en); }
+                    tool-activated(id) => { root.custom-module-activated(id); }
+                }
+
+                if root.active-module-id == "diagnostics": DiagnosticsPage {
+                    width: 100%;
+                    height: 100%;
+                    active-backend-label: root.active-backend-label;
+                    active-backend-is-gpu: root.active-backend-is-gpu;
+                    gpu-adapter-name: root.gpu-adapter-name;
+                    gpu-is-integrated: root.gpu-is-integrated;
+                    gpu-vram-text: root.gpu-vram-text;
+                    fps-text: root.fps-text;
+                    present-ms-text: root.present-ms-text;
+                    dirty-rect-count: root.dirty-rect-count;
+                    surface-kind-text: root.surface-kind-text;
+                    egfx-active: root.egfx-active;
+                    hw-decode-active: root.hw-decode-active;
+                    resolution-text: root.resolution-text;
+                    bandwidth-text: root.bandwidth-text;
+                    process-cpu-text: root.process-cpu-text;
+                    process-mem-text: root.process-mem-text;
+                    frames-summary-text: root.frames-summary-text;
+                    logs: root.logs;
+                    log-file-path: root.log-file-path;
+                    clear-logs-requested => { root.clear-logs-requested(); }
+                    open-log-dir-requested => { root.open-log-dir-requested(); }
+                }
+
+                if root.active-module-id == "settings": SettingsPage {
+                    width: 100%;
+                    height: 100%;
+                    dark-theme <=> root.dark-theme;
+                    compact-rail <=> root.rail-collapsed;
+                    default-backend <=> root.render-backend;
+                    prefer-igpu <=> root.prefer-igpu;
+                    default-scale-mode <=> root.scale-mode;
+                    default-enable-egfx <=> root.default-enable-egfx;
+                    default-prefer-hw-decode <=> root.default-prefer-hw-decode;
+                    default-accept-invalid-certs <=> root.default-accept-invalid-certs;
+                    default-resolution-preset <=> root.default-resolution-preset;
+
+                    settings-changed => { root.settings-changed(); }
+                    theme-changed(d) => { root.theme-changed(d); }
+                    backend-changed(b) => { root.backend-changed(b); }
+                    scale-mode-changed(m) => { root.scale-mode-changed(m); }
+                }
+
+                if root.active-module-id != "remote-desktop"
+                    && root.active-module-id != "profiles"
+                    && root.active-module-id != "extensions"
+                    && root.active-module-id != "diagnostics"
+                    && root.active-module-id != "settings": CustomModulePage {
+                    width: 100%;
+                    height: 100%;
+                    module-id: root.active-module-id;
+                    module-title: root.active-custom-title;
+                    module-subtitle: root.active-custom-subtitle;
+                    module-description: root.active-custom-description;
+                    module-icon: root.active-custom-icon;
+                    module-status: root.active-custom-status;
+
+                    back-to-extensions => {
+                        root.active-module-id = "extensions";
+                        root.active-module-title = "扩展工具箱";
+                        root.active-module-requires-viewport = false;
+                        root.module-selected("extensions");
+                    }
+                    trigger-module-action(id) => {
+                        root.custom-module-activated(id);
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // Slim Bottom Status Bar (26px, hidden in fullscreen)
+        // =====================================================================
+        if !root.fullscreen: Rectangle {
+            height: 26px;
+            background: Theme.bg-statusbar;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 14px;
+                alignment: space-between;
+
+                // Left: Connection dot + state + Backend + Decode
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: root.session-status == 3 ? Theme.success
+                                    : (root.session-status == 1 || root.session-status == 2 || root.session-status == 4) ? Theme.warning
+                                    : root.session-status == 5 ? Theme.danger
+                                    : Theme.text-muted;
+                            }
+                        }
+                        Text {
+                            text: root.session-status-text;
+                            font-family: Theme.font-ui;
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text { text: "|"; font-size: 11px; color: Theme.border-strong; vertical-alignment: center; }
+
+                    Text {
+                        text: root.active-backend-label;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.active-backend-is-gpu ? Theme.accent : Theme.warning;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.fps-text + " FPS";
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.present-ms-text + " · " + (root.hw-decode-active ? "HW Decode" : "SW Decode");
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Right: Resolution + CPU% + Active Module
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: end;
+
+                    Text {
+                        text: root.resolution-text;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "CPU " + root.process-cpu-text;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Text { text: "|"; font-size: 11px; color: Theme.border-strong; vertical-alignment: center; }
+
+                    Text {
+                        text: root.active-module-title;
+                        font-family: Theme.font-ui;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

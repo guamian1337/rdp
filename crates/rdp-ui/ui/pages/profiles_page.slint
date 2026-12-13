@@ -1,0 +1,359 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ProfileItem } from "../models.slint";
+import { VectorIcon } from "../components/icon.slint";
+import { FluentButton } from "../components/button.slint";
+import { TagPill } from "../components/badge.slint";
+import { FluentToggle, FluentInput } from "../components/toggle.slint";
+import { SegmentedControl2, SegmentedControl3 } from "../components/segmented.slint";
+import { SurfaceCard } from "../components/card.slint";
+
+export component ProfilesPage inherits VerticalLayout {
+    in property <[ProfileItem]> profiles;
+    in-out property <string> search-query: "";
+    in-out property <string> selected-profile-id: "local-test";
+
+    // Inline editor draft fields
+    in-out property <string> edit-id: "local-test";
+    in-out property <string> edit-name: "本地测试 (127.0.0.1)";
+    in-out property <string> edit-host: "127.0.0.1";
+    in-out property <string> edit-port: "3389";
+    in-out property <string> edit-username: "bgi";
+    in-out property <string> edit-password: "123456";
+    in-out property <string> edit-domain: "";
+    in-out property <string> edit-width: "1920";
+    in-out property <string> edit-height: "1080";
+    in-out property <bool> edit-enable-egfx: true;
+    in-out property <bool> edit-prefer-hw-decode: true;
+    in-out property <bool> edit-accept-invalid-certs: true;
+    in-out property <int> edit-scale-mode: 1;
+    in-out property <int> edit-render-backend: 0;
+
+    callback search-changed(string);
+    callback select-profile(string);
+    callback new-profile-requested();
+    callback save-profile-requested(
+        string, string, string, string, string, string, string,
+        string, string, bool, bool, bool, int, int
+    );
+    callback delete-profile-requested(string);
+    callback connect-profile-requested(string);
+
+    padding: 20px;
+    spacing: 16px;
+
+    // Header
+    HorizontalLayout {
+        alignment: space-between;
+
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: "连接管理";
+                font-family: Theme.font-ui;
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "管理远程桌面主机配置、协议选项与默认渲染策略";
+                font-family: Theme.font-ui;
+                font-size: 12.5px;
+                color: Theme.text-muted;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                FluentInput {
+                    width: 220px;
+                    text <=> root.search-query;
+                    placeholder: "搜索主机或名称...";
+                    edited(q) => { root.search-changed(q); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    label: "新建连接";
+                    icon: "plus";
+                    variant: "primary";
+                    clicked => { root.new-profile-requested(); }
+                }
+            }
+        }
+    }
+
+    // Main Split Area
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: 16px;
+
+        // Left: Saved Profiles List
+        SurfaceCard {
+            horizontal-stretch: 1;
+            title: "主机列表";
+            card-padding: 12px;
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    for prof in root.profiles: Rectangle {
+                        height: 76px;
+                        border-radius: Theme.radius-sm;
+                        background: prof.id == root.selected-profile-id ? Theme.accent-soft
+                            : pta.has-hover ? Theme.bg-surface-hover
+                            : Theme.bg-surface-elevated;
+                        border-width: 1px;
+                        border-color: prof.id == root.selected-profile-id ? Theme.accent-border : Theme.border-subtle;
+
+                        pta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-profile-id = prof.id;
+                                root.select-profile(prof.id);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: prof.name;
+                                    font-family: Theme.font-ui;
+                                    font-size: 13.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: prof.host + ":" + prof.port + "  ·  " + prof.username + "  ·  " + prof.width + "×" + prof.height;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    TagPill {
+                                        text: prof.enable-egfx ? "EGFX" : "FastPath";
+                                        tone: prof.enable-egfx ? "accent" : "neutral";
+                                        mono: true;
+                                    }
+                                    TagPill {
+                                        text: prof.render-backend == 0 ? "Auto D3D11" : "纯 CPU";
+                                        tone: prof.render-backend == 0 ? "success" : "warning";
+                                        mono: true;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                FluentButton {
+                                    label: "连接";
+                                    icon: "play";
+                                    variant: "primary";
+                                    compact: true;
+                                    clicked => { root.connect-profile-requested(prof.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right: Profile Detail Editor
+        SurfaceCard {
+            horizontal-stretch: 1;
+            title: "配置详情";
+            subtitle: "修改后点击保存即可更新本地列表";
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "配置名称"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                        FluentInput { text <=> root.edit-name; placeholder: "例如：开发机 / 本地测试"; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 3;
+                            spacing: 4px;
+                            Text { text: "主机地址"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-host; placeholder: "127.0.0.1"; mono: true; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "端口"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-port; placeholder: "3389"; mono: true; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "用户名"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-username; placeholder: "bgi"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "密码"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-password; placeholder: "••••••"; is-password: true; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: 4px;
+                            Text { text: "域 (可选)"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-domain; placeholder: "WORKGROUP"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "宽度"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-width; placeholder: "1920"; mono: true; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "高度"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            FluentInput { text <=> root.edit-height; placeholder: "1080"; mono: true; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "缩放模式"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            SegmentedControl3 {
+                                option-0: "自适应";
+                                option-1: "1:1";
+                                option-2: "拉伸";
+                                current-index <=> root.edit-scale-mode;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "渲染后端"; font-family: Theme.font-ui; font-size: 12px; color: Theme.text-secondary; }
+                            SegmentedControl2 {
+                                option-0: "Auto D3D11";
+                                option-1: "纯 CPU";
+                                current-index <=> root.edit-render-backend;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-surface-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "启用 EGFX 图形管线"; font-family: Theme.font-ui; font-size: 12.5px; color: Theme.text-primary; vertical-alignment: center; }
+                                FluentToggle { checked <=> root.edit-enable-egfx; }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "优先 D3D11VA 硬件解码"; font-family: Theme.font-ui; font-size: 12.5px; color: Theme.text-primary; vertical-alignment: center; }
+                                FluentToggle { checked <=> root.edit-prefer-hw-decode; }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "允许自签名 TLS 证书"; font-family: Theme.font-ui; font-size: 12.5px; color: Theme.text-primary; vertical-alignment: center; }
+                                FluentToggle { checked <=> root.edit-accept-invalid-certs; }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        FluentButton {
+                            label: "删除配置";
+                            icon: "trash";
+                            variant: "danger";
+                            clicked => { root.delete-profile-requested(root.edit-id); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FluentButton {
+                                label: "保存修改";
+                                variant: "secondary";
+                                clicked => {
+                                    root.save-profile-requested(
+                                        root.edit-id, root.edit-name, root.edit-host, root.edit-port,
+                                        root.edit-username, root.edit-password, root.edit-domain,
+                                        root.edit-width, root.edit-height,
+                                        root.edit-enable-egfx, root.edit-prefer-hw-decode,
+                                        root.edit-accept-invalid-certs,
+                                        root.edit-scale-mode, root.edit-render-backend
+                                    );
+                                }
+                            }
+                            FluentButton {
+                                label: "保存并连接";
+                                icon: "play";
+                                variant: "primary";
+                                clicked => {
+                                    root.save-profile-requested(
+                                        root.edit-id, root.edit-name, root.edit-host, root.edit-port,
+                                        root.edit-username, root.edit-password, root.edit-domain,
+                                        root.edit-width, root.edit-height,
+                                        root.edit-enable-egfx, root.edit-prefer-hw-decode,
+                                        root.edit-accept-invalid-certs,
+                                        root.edit-scale-mode, root.edit-render-backend
+                                    );
+                                    root.connect-profile-requested(root.edit-id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

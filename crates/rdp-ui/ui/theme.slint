@@ -1,0 +1,59 @@
+// Fluent / Windows 11 inspired design tokens with Dark & Light theme support.
+// Designed for Slint pure-CPU software renderer: crisp 1px borders, clean elevation
+// hierarchy, readable Chinese + Latin typography, and zero heavy blur/shader cost.
+
+export global Theme {
+    in-out property <bool> dark: true;
+
+    // Typography
+    out property <string> font-ui: "Microsoft YaHei UI";
+    out property <string> font-mono: "Cascadia Mono";
+
+    // Surfaces
+    out property <color> bg-canvas: dark ? #121418 : #f3f5f8;
+    out property <color> bg-rail: dark ? #171a21 : #e9eef5;
+    out property <color> bg-surface: dark ? #1c2028 : #ffffff;
+    out property <color> bg-surface-elevated: dark ? #232833 : #f7f9fc;
+    out property <color> bg-surface-hover: dark ? #2a303d : #eef2f7;
+    out property <color> bg-surface-active: dark ? #323949 : #e1e8f0;
+    out property <color> bg-input: dark ? #15181f : #ffffff;
+    out property <color> bg-viewport: #0b0d11;
+    out property <color> bg-statusbar: dark ? #15181f : #e6ebf2;
+    out property <color> bg-toolbar: dark ? #191d24 : #f8fafc;
+
+    // Borders
+    out property <color> border-subtle: dark ? #282e3b : #dce3ed;
+    out property <color> border-strong: dark ? #384152 : #c4cfde;
+    out property <color> border-focus: dark ? #4cc2ff : #0067c0;
+
+    // Text
+    out property <color> text-primary: dark ? #eef2f7 : #161b24;
+    out property <color> text-secondary: dark ? #9faab9 : #4a5568;
+    out property <color> text-muted: dark ? #6d7889 : #7b8698;
+
+    // Accent
+    out property <color> accent: dark ? #4cc2ff : #0067c0;
+    out property <color> accent-hover: dark ? #68cdff : #1477cc;
+    out property <color> accent-pressed: dark ? #35aee8 : #0056a1;
+    out property <color> accent-soft: dark ? #4cc2ff22 : #0067c018;
+    out property <color> accent-border: dark ? #4cc2ff55 : #0067c044;
+    out property <color> accent-fg: dark ? #08131d : #ffffff;
+
+    // Semantic Status
+    out property <color> success: dark ? #4ade80 : #16a34a;
+    out property <color> success-soft: dark ? #4ade8022 : #16a34a1a;
+    out property <color> warning: dark ? #fbbf24 : #d97706;
+    out property <color> warning-soft: dark ? #fbbf2422 : #d977061a;
+    out property <color> danger: dark ? #f87171 : #dc2626;
+    out property <color> danger-soft: dark ? #f8717122 : #dc26261a;
+    out property <color> danger-hover: dark ? #ef4444 : #b91c1c;
+    out property <color> info: dark ? #60a5fa : #2563eb;
+    out property <color> info-soft: dark ? #60a5fa22 : #2563eb1a;
+
+    // Spacing & Radius
+    out property <length> radius-xs: 4px;
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 12px;
+    out property <length> radius-pill: 999px;
+}

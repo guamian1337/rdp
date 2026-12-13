@@ -1,0 +1,88 @@
+import { Theme } from "../theme.slint";
+
+export component FluentToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    background: checked ? Theme.accent : Theme.bg-input;
+    border-width: 1px;
+    border-color: checked ? Theme.accent : Theme.border-strong;
+    opacity: enabled ? 1.0 : 0.5;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        background: root.checked ? Theme.accent-fg : Theme.text-secondary;
+    }
+}
+
+export component FluentInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> is-password: false;
+    in property <bool> mono: false;
+    callback edited(string);
+    callback accepted();
+
+    height: 34px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.border-focus : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: stretch;
+
+        Rectangle {
+            clip: true;
+
+            if root.text == "" && root.placeholder != "": Text {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+                text: root.placeholder;
+                font-family: root.mono ? Theme.font-mono : Theme.font-ui;
+                font-size: 13px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+
+            ti := TextInput {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                font-family: root.mono ? Theme.font-mono : Theme.font-ui;
+                font-size: 13px;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-fg;
+                input-type: root.is-password ? InputType.password : InputType.text;
+                single-line: true;
+                vertical-alignment: center;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}

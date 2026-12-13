@@ -1,0 +1,1057 @@
+//! Independent Win32 child HWND presenter (`ViewportPresenter` implementation).
+//!
+//! Supports D3D11 (preferring iGPU, zero-copy `D3d11Texture` + NV12 + BGRA dirty-rect)
+//! with seamless runtime fallback to pure-CPU GDI presentation.
+
+pub mod coords;
+pub mod cpu_presenter;
+pub mod d3d11_presenter;
+pub mod device;
+pub mod hwnd_host;
+pub mod nv12;
+
+use std::time::Instant;
+
+use tracing::{info, warn};
+
+pub use coords::{DestRect, compute_dest_rect, map_client_to_remote};
+pub use cpu_presenter::CpuPresenter;
+pub use d3d11_presenter::D3d11Presenter;
+pub use device::{SharedD3d11Device, enumerate_adapters};
+pub use hwnd_host::HwndHost;
+pub use nv12::nv12_to_bgra;
+pub use rdp_core::{
+    ActiveRenderBackend, CoreError, CoreResult, D3d11DeviceHandle, D3d11DeviceProvider,
+    FrameSurface, GpuAdapterInfo, GpuDeviceConfig, InputCallback, InputEvent, PointerUpdate,
+    PresentStats, RawHwnd, RenderBackend, ScaleMode, ViewportPresenter, ViewportRect,
+};
+
+/// Production Win32 child-HWND viewport presenter with single shared `ID3D11Device`
+/// (preferring integrated GPU) and automatic seamless pure-CPU GDI fallback.
+pub struct Win32ViewportPresenter {
+    config: GpuDeviceConfig,
+    active_backend: ActiveRenderBackend,
+    shared_device: Option<SharedD3d11Device>,
+    parent_hwnd: Option<RawHwnd>,
+    last_rect: ViewportRect,
+    last_visible: bool,
+    dirty_while_hidden: bool,
+    pending_host_recreate: bool,
+    host: Option<HwndHost>,
+    d3d11: Option<D3d11Presenter>,
+    cpu: CpuPresenter,
+    last_surface: Option<FrameSurface>,
+    scale_mode: ScaleMode,
+    remote_resolution: (u32, u32),
+    input_callback: Option<InputCallback>,
+    dropped_frames: u64,
+}
+
+impl Win32ViewportPresenter {
+    /// Creates a new presenter using `config`.
+    ///
+    /// When `config.backend == RenderBackend::AutoD3d11`, eagerly initializes the single
+    /// shared `ID3D11Device` so `device_handle()` is immediately available for D3D11VA
+    /// decoders. If D3D11 initialization fails, seamlessly falls back to `ActiveRenderBackend::Cpu`.
+    pub fn new(config: GpuDeviceConfig) -> Self {
+        let (shared_device, active_backend) = match config.backend {
+            RenderBackend::ForceCpu => (None, ActiveRenderBackend::Cpu),
+            RenderBackend::AutoD3d11 => match SharedD3d11Device::create(&config) {
+                Ok(dev) => (Some(dev), ActiveRenderBackend::D3d11),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "D3D11 device initialization failed; falling back to pure-CPU GDI backend"
+                    );
+                    (None, ActiveRenderBackend::Cpu)
+                }
+            },
+        };
+
+        Self {
+            config,
+            active_backend,
+            shared_device,
+            parent_hwnd: None,
+            last_rect: ViewportRect::default(),
+            last_visible: true,
+            dirty_while_hidden: false,
+            pending_host_recreate: false,
+            host: None,
+            d3d11: None,
+            cpu: CpuPresenter::new(),
+            last_surface: None,
+            scale_mode: ScaleMode::Fit,
+            remote_resolution: (0, 0),
+            input_callback: None,
+            dropped_frames: 0,
+        }
+    }
+
+    /// Returns the current device configuration.
+    #[inline]
+    pub fn config(&self) -> &GpuDeviceConfig {
+        &self.config
+    }
+
+    /// Returns the currently active presentation backend.
+    #[inline]
+    pub fn active_backend(&self) -> ActiveRenderBackend {
+        self.active_backend
+    }
+
+    /// Updates the native Win32 hardware cursor on the attached child viewport `HWND`.
+    pub fn set_pointer(&mut self, update: PointerUpdate) {
+        if let Some(host) = &self.host {
+            host.set_pointer(update);
+        }
+    }
+
+    fn init_d3d11_presenter_for_host(&mut self) {
+        #[cfg(windows)]
+        {
+            let (Some(shared), Some(host)) = (&self.shared_device, &self.host) else {
+                return;
+            };
+            let (w, h) = host.viewport_size();
+            match D3d11Presenter::new(shared, host.hwnd(), w, h) {
+                Ok(p) => {
+                    self.d3d11 = Some(p);
+                    self.active_backend = ActiveRenderBackend::D3d11;
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "D3D11Presenter initialization failed; falling back to pure-CPU GDI backend"
+                    );
+                    self.d3d11 = None;
+                    self.shared_device = None;
+                    self.active_backend = ActiveRenderBackend::Cpu;
+                }
+            }
+        }
+    }
+
+    fn full_cpu_surface(&self) -> Option<FrameSurface> {
+        let (w, h) = self.cpu.dimensions();
+        let fb = self.cpu.framebuffer();
+        if w == 0 || h == 0 || fb.is_empty() {
+            return None;
+        }
+        Some(FrameSurface::BgraDirty {
+            width: w,
+            height: h,
+            stride: w * 4,
+            data: std::sync::Arc::from(fb),
+            dirty_rects: Vec::new(),
+        })
+    }
+
+    fn redraw_d3d11(&mut self) {
+        let res = match &self.d3d11 {
+            Some(d3d11) => d3d11.redraw(self.scale_mode),
+            None => return,
+        };
+        if let Err(err) = res {
+            match err {
+                CoreError::DeviceLost(msg) => {
+                    self.trigger_cpu_fallback(&msg);
+                }
+                other => {
+                    warn!(error = %other, "D3D11 redraw failed");
+                }
+            }
+        }
+    }
+
+    fn trigger_cpu_fallback(&mut self, reason: &str) {
+        warn!(reason, "Switching viewport presenter to pure-CPU GDI fallback");
+        self.d3d11 = None;
+        self.shared_device = None;
+        self.active_backend = ActiveRenderBackend::Cpu;
+        self.recreate_host_if_attached();
+    }
+
+    /// Recreates the child `HwndHost` so GDI presentation never shares an `HWND` that was
+    /// previously bound to a DXGI flip-model swapchain (and vice-versa).
+    ///
+    /// If called from a non-creator worker thread (e.g. `frame_thread` during `trigger_cpu_fallback`),
+    /// drops the old host (posting `WM_DESTROY_HOST` to the UI thread) and defers creation of the
+    /// replacement `HwndHost` until the next `set_bounds` or `set_visible` on the UI thread.
+    fn recreate_host_if_attached(&mut self) {
+        let Some(parent) = self.parent_hwnd else {
+            return;
+        };
+        if let Some(host) = &self.host {
+            if !host.is_on_creator_thread() {
+                self.d3d11 = None;
+                self.host = None;
+                self.pending_host_recreate = true;
+                return;
+            }
+        } else if !self.pending_host_recreate {
+            return;
+        }
+        self.d3d11 = None;
+        self.host = None;
+        self.pending_host_recreate = false;
+        match HwndHost::create(
+            parent,
+            self.last_rect,
+            self.scale_mode,
+            self.remote_resolution.0,
+            self.remote_resolution.1,
+            self.input_callback.clone(),
+        ) {
+            Ok(host) => {
+                let _ = host.set_visible(self.last_visible);
+                self.host = Some(host);
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to recreate child HwndHost on backend switch");
+            }
+        }
+    }
+
+    fn ensure_host_recreated(&mut self) {
+        if !self.pending_host_recreate {
+            return;
+        }
+        let Some(parent) = self.parent_hwnd else {
+            self.pending_host_recreate = false;
+            return;
+        };
+        match HwndHost::create(
+            parent,
+            self.last_rect,
+            self.scale_mode,
+            self.remote_resolution.0,
+            self.remote_resolution.1,
+            self.input_callback.clone(),
+        ) {
+            Ok(host) => {
+                let _ = host.set_visible(self.last_visible);
+                self.host = Some(host);
+                self.pending_host_recreate = false;
+                if self.active_backend == ActiveRenderBackend::D3d11 && self.shared_device.is_some()
+                {
+                    self.init_d3d11_presenter_for_host();
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to recreate deferred child HwndHost on UI thread");
+            }
+        }
+    }
+}
+
+impl D3d11DeviceProvider for Win32ViewportPresenter {
+    fn d3d11_device(&self) -> Option<D3d11DeviceHandle> {
+        if self.active_backend == ActiveRenderBackend::D3d11 {
+            self.shared_device.as_ref().and_then(|d| d.to_handle())
+        } else {
+            None
+        }
+    }
+
+    fn active_backend(&self) -> ActiveRenderBackend {
+        self.active_backend
+    }
+}
+
+impl ViewportPresenter for Win32ViewportPresenter {
+    fn attach(&mut self, parent_hwnd: RawHwnd, rect: ViewportRect) -> CoreResult<RawHwnd> {
+        // Tear down any existing child HWND first.
+        if self.host.is_some() {
+            self.detach()?;
+        }
+
+        self.parent_hwnd = Some(parent_hwnd);
+        self.last_rect = rect;
+        self.pending_host_recreate = false;
+
+        let host = HwndHost::create(
+            parent_hwnd,
+            rect,
+            self.scale_mode,
+            self.remote_resolution.0,
+            self.remote_resolution.1,
+            self.input_callback.clone(),
+        )?;
+        let _ = host.set_visible(self.last_visible);
+        let raw = host.raw_hwnd();
+        self.host = Some(host);
+
+        if self.active_backend == ActiveRenderBackend::D3d11 && self.shared_device.is_some() {
+            self.init_d3d11_presenter_for_host();
+        }
+        #[cfg(windows)]
+        if self.active_backend == ActiveRenderBackend::Cpu {
+            if let Some(h) = &self.host {
+                let (w, h_px) = h.viewport_size();
+                let _ = self.cpu.redraw_to_hwnd(h.hwnd(), w, h_px, self.scale_mode);
+            }
+        }
+
+        Ok(raw)
+    }
+
+    fn detach(&mut self) -> CoreResult<()> {
+        self.d3d11 = None;
+        self.host = None;
+        self.parent_hwnd = None;
+        self.pending_host_recreate = false;
+        Ok(())
+    }
+
+    fn child_hwnd(&self) -> Option<RawHwnd> {
+        self.host.as_ref().map(|h| h.raw_hwnd())
+    }
+
+    fn set_bounds(&mut self, rect: ViewportRect) -> CoreResult<()> {
+        self.last_rect = rect;
+        self.ensure_host_recreated();
+        let host = self.host.as_ref().ok_or(CoreError::NotAttached)?;
+        host.set_bounds(rect)?;
+
+        if let Some(d3d11) = &mut self.d3d11 {
+            if let Err(err) = d3d11.resize(rect.width, rect.height) {
+                match err {
+                    CoreError::DeviceLost(msg) => {
+                        self.trigger_cpu_fallback(&msg);
+                    }
+                    other => {
+                        warn!(error = %other, "D3D11 swapchain resize failed");
+                    }
+                }
+            } else {
+                self.redraw_d3d11();
+            }
+        }
+        #[cfg(windows)]
+        if self.active_backend == ActiveRenderBackend::Cpu {
+            if let Some(h) = &self.host {
+                let _ = self
+                    .cpu
+                    .redraw_to_hwnd(h.hwnd(), rect.width, rect.height, self.scale_mode);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_visible(&mut self, visible: bool) -> CoreResult<()> {
+        self.last_visible = visible;
+        self.ensure_host_recreated();
+        let host = self.host.as_ref().ok_or(CoreError::NotAttached)?;
+        host.set_visible(visible)?;
+        if visible {
+            if self.dirty_while_hidden {
+                self.dirty_while_hidden = false;
+                if self.active_backend == ActiveRenderBackend::D3d11 {
+                    if let Some(surface) = self.full_cpu_surface().or_else(|| self.last_surface.clone())
+                    {
+                        let _ = self.present(surface);
+                        return Ok(());
+                    }
+                } else if self.cpu.framebuffer().is_empty() {
+                    if let Some(surface) = self.last_surface.clone() {
+                        let _ = self.present(surface);
+                        return Ok(());
+                    }
+                }
+            }
+            if self.d3d11.is_some() {
+                self.redraw_d3d11();
+            }
+            #[cfg(windows)]
+            if self.active_backend == ActiveRenderBackend::Cpu {
+                if let Some(host) = &self.host {
+                    let (w, h) = host.viewport_size();
+                    let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_remote_resolution(&mut self, width: u32, height: u32) {
+        self.remote_resolution = (width, height);
+        if let Some(host) = &self.host {
+            host.set_remote_resolution(width, height);
+        }
+    }
+
+    fn present(&mut self, surface: FrameSurface) -> CoreResult<PresentStats> {
+        let start = Instant::now();
+        let (frame_width, frame_height) = surface.dimensions();
+        if frame_width > 0 && frame_height > 0 && self.remote_resolution != (frame_width, frame_height) {
+            self.set_remote_resolution(frame_width, frame_height);
+        }
+        if !matches!(surface, FrameSurface::D3d11Texture { .. }) {
+            self.last_surface = Some(surface.clone());
+        }
+
+        if !self.last_visible {
+            self.dirty_while_hidden = true;
+            if matches!(
+                surface,
+                FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
+            ) {
+                let _ = self.cpu.update_framebuffer(&surface);
+            }
+            return Ok(PresentStats {
+                backend: self.active_backend,
+                frame_width,
+                frame_height,
+                dirty_rect_count: 0,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred: false,
+            });
+        }
+        self.dirty_while_hidden = false;
+
+        if self.pending_host_recreate && self.host.is_none() {
+            if matches!(
+                surface,
+                FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
+            ) {
+                let _ = self.cpu.update_framebuffer(&surface);
+            }
+            return Ok(PresentStats {
+                backend: self.active_backend,
+                frame_width,
+                frame_height,
+                dirty_rect_count: 0,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred: false,
+            });
+        }
+
+        if self.host.is_none() {
+            return Err(CoreError::NotAttached);
+        }
+
+        let mut fallback_occurred = false;
+
+        if self.active_backend == ActiveRenderBackend::D3d11 {
+            if let Some(d3d11) = &mut self.d3d11 {
+                match d3d11.present(&surface, self.scale_mode) {
+                    Ok(dirty_rect_count) => {
+                        if matches!(
+                            surface,
+                            FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
+                        ) {
+                            let _ = self.cpu.update_framebuffer(&surface);
+                        }
+                        return Ok(PresentStats {
+                            backend: ActiveRenderBackend::D3d11,
+                            frame_width,
+                            frame_height,
+                            dirty_rect_count,
+                            present_time_us: start.elapsed().as_micros() as u64,
+                            dropped_frames: self.dropped_frames,
+                            fallback_occurred: false,
+                        });
+                    }
+                    Err(CoreError::DeviceLost(reason)) => {
+                        self.trigger_cpu_fallback(&reason);
+                        fallback_occurred = true;
+                    }
+                    Err(CoreError::RenderBackend(reason)) => {
+                        self.trigger_cpu_fallback(&reason);
+                        fallback_occurred = true;
+                    }
+                    Err(err) => {
+                        self.dropped_frames += 1;
+                        return Err(err);
+                    }
+                }
+            } else {
+                self.trigger_cpu_fallback("D3D11Presenter missing while D3D11 backend active");
+                fallback_occurred = true;
+            }
+        }
+
+        // Pure-CPU GDI path (or seamless fallback from D3D11 failure)
+        #[cfg(windows)]
+        let cpu_res = if let Some(host) = &self.host {
+            let (vp_w, vp_h) = host.viewport_size();
+            self.cpu
+                .present_to_hwnd(host.hwnd(), vp_w, vp_h, &surface, self.scale_mode)
+        } else if matches!(
+            surface,
+            FrameSurface::BgraDirty { .. } | FrameSurface::Nv12 { .. }
+        ) {
+            self.cpu.update_framebuffer(&surface)
+        } else {
+            Ok(0)
+        };
+
+        #[cfg(not(windows))]
+        let cpu_res = self.cpu.update_framebuffer(&surface);
+
+        match cpu_res {
+            Ok(dirty_rect_count) => Ok(PresentStats {
+                backend: ActiveRenderBackend::Cpu,
+                frame_width,
+                frame_height,
+                dirty_rect_count,
+                present_time_us: start.elapsed().as_micros() as u64,
+                dropped_frames: self.dropped_frames,
+                fallback_occurred,
+            }),
+            Err(err) => {
+                self.dropped_frames += 1;
+                Err(err)
+            }
+        }
+    }
+
+    fn set_scale_mode(&mut self, mode: ScaleMode) {
+        self.scale_mode = mode;
+        if let Some(host) = &self.host {
+            host.set_scale_mode(mode);
+        }
+        if self.d3d11.is_some() {
+            self.redraw_d3d11();
+        }
+        #[cfg(windows)]
+        if self.active_backend == ActiveRenderBackend::Cpu {
+            if let Some(host) = &self.host {
+                let (w, h) = host.viewport_size();
+                let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+            }
+        }
+    }
+
+    fn scale_mode(&self) -> ScaleMode {
+        self.scale_mode
+    }
+
+    fn set_backend(&mut self, backend: RenderBackend) -> CoreResult<ActiveRenderBackend> {
+        self.config.backend = backend;
+        match backend {
+            RenderBackend::ForceCpu => {
+                info!("Switching viewport presenter backend to ForceCpu");
+                let was_d3d11 = self.active_backend == ActiveRenderBackend::D3d11;
+                self.d3d11 = None;
+                self.shared_device = None;
+                self.active_backend = ActiveRenderBackend::Cpu;
+                if was_d3d11 {
+                    self.recreate_host_if_attached();
+                }
+                if self.cpu.framebuffer().is_empty() {
+                    if let Some(surface) = self.last_surface.clone() {
+                        let _ = self.cpu.update_framebuffer(&surface);
+                    }
+                }
+                #[cfg(windows)]
+                if let Some(host) = &self.host {
+                    let (w, h) = host.viewport_size();
+                    let _ = self.cpu.redraw_to_hwnd(host.hwnd(), w, h, self.scale_mode);
+                }
+                Ok(ActiveRenderBackend::Cpu)
+            }
+            RenderBackend::AutoD3d11 => {
+                if self.active_backend == ActiveRenderBackend::D3d11 && self.shared_device.is_some()
+                {
+                    if self.host.is_some() && self.d3d11.is_none() {
+                        self.init_d3d11_presenter_for_host();
+                    }
+                    return Ok(self.active_backend);
+                }
+
+                let was_cpu = self.active_backend == ActiveRenderBackend::Cpu;
+                match SharedD3d11Device::create(&self.config) {
+                    Ok(dev) => {
+                        self.shared_device = Some(dev);
+                        self.active_backend = ActiveRenderBackend::D3d11;
+                        if was_cpu {
+                            self.recreate_host_if_attached();
+                        }
+                        if self.host.is_some() {
+                            self.init_d3d11_presenter_for_host();
+                            if let Some(surface) =
+                                self.full_cpu_surface().or_else(|| self.last_surface.clone())
+                            {
+                                if let Some(d3d11) = &mut self.d3d11 {
+                                    if let Err(err) = d3d11.present(&surface, self.scale_mode) {
+                                        match err {
+                                            CoreError::DeviceLost(reason)
+                                            | CoreError::RenderBackend(reason) => {
+                                                self.trigger_cpu_fallback(&reason);
+                                            }
+                                            other => {
+                                                warn!(
+                                                    error = %other,
+                                                    "Failed to upload CPU framebuffer after AutoD3d11 switch"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(self.active_backend)
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "AutoD3d11 requested but D3D11 init failed; staying on CPU backend"
+                        );
+                        self.d3d11 = None;
+                        self.shared_device = None;
+                        self.active_backend = ActiveRenderBackend::Cpu;
+                        Ok(ActiveRenderBackend::Cpu)
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_backend(&self) -> ActiveRenderBackend {
+        self.active_backend
+    }
+
+    fn device_handle(&self) -> Option<D3d11DeviceHandle> {
+        self.d3d11_device()
+    }
+
+    fn adapter_info(&self) -> Option<GpuAdapterInfo> {
+        if self.active_backend == ActiveRenderBackend::D3d11 {
+            self.shared_device.as_ref().map(|d| d.adapter_info().clone())
+        } else {
+            None
+        }
+    }
+
+    fn set_input_callback(&mut self, callback: Option<InputCallback>) {
+        self.input_callback = callback.clone();
+        if let Some(host) = &self.host {
+            host.set_input_callback(callback);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rdp_core::DirtyRect;
+
+    use super::*;
+
+    #[test]
+    fn enumerate_dxgi_adapters_succeeds() {
+        let adapters = enumerate_adapters().expect("enumerate_adapters should succeed");
+        #[cfg(windows)]
+        {
+            assert!(
+                !adapters.is_empty(),
+                "Windows machine should enumerate at least one DXGI adapter"
+            );
+            for a in &adapters {
+                println!(
+                    "Adapter: {} | vendor=0x{:04x} device=0x{:04x} igpu={} sw={} vram={}MB shared={}MB",
+                    a.name,
+                    a.vendor_id,
+                    a.device_id,
+                    a.is_integrated,
+                    a.is_software,
+                    a.dedicated_vram_mb,
+                    a.shared_system_mb
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coordinate_mapping_fit_original_stretch() {
+        // Remote 1920x1080 inside 1920x1200 viewport:
+        // Fit -> dst is (0, 60, 1920, 1080)
+        assert_eq!(
+            compute_dest_rect(1920, 1200, 1920, 1080, ScaleMode::Fit),
+            DestRect::new(0, 60, 1920, 1080)
+        );
+        // Top letterbox bar clamps to y = 0
+        assert_eq!(
+            map_client_to_remote(960, 10, 1920, 1200, 1920, 1080, ScaleMode::Fit),
+            (960, 0)
+        );
+        // Center of viewport maps to center of remote
+        assert_eq!(
+            map_client_to_remote(960, 600, 1920, 1200, 1920, 1080, ScaleMode::Fit),
+            (960, 540)
+        );
+        // Bottom letterbox bar clamps to y = 1079
+        assert_eq!(
+            map_client_to_remote(960, 1190, 1920, 1200, 1920, 1080, ScaleMode::Fit),
+            (960, 1079)
+        );
+
+        // Stretch: 960x540 viewport -> 1920x1080 remote (2x scale)
+        assert_eq!(
+            map_client_to_remote(480, 270, 960, 540, 1920, 1080, ScaleMode::Stretch),
+            (960, 540)
+        );
+
+        // Original: 800x600 remote inside 1000x800 viewport -> centered at (100, 100)
+        assert_eq!(
+            compute_dest_rect(1000, 800, 800, 600, ScaleMode::Original),
+            DestRect::new(100, 100, 800, 600)
+        );
+        assert_eq!(
+            map_client_to_remote(150, 200, 1000, 800, 800, 600, ScaleMode::Original),
+            (50, 100)
+        );
+        // Outside left/top clamps to 0
+        assert_eq!(
+            map_client_to_remote(20, 10, 1000, 800, 800, 600, ScaleMode::Original),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn nv12_to_bgra_cpu_conversion_accuracy() {
+        // 4x4 frame: pure white in limited-range BT.709 (Y=235, U=128, V=128)
+        let y_white = vec![235u8; 4 * 4];
+        let uv_neutral = vec![128u8; 4 * 2];
+        let mut bgra = Vec::new();
+        nv12_to_bgra(4, 4, 4, 4, &y_white, &uv_neutral, &mut bgra).unwrap();
+        assert_eq!(bgra.len(), 4 * 4 * 4);
+        for px in bgra.chunks_exact(4) {
+            assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
+        }
+
+        // Pure black in limited-range BT.709 (Y=16, U=128, V=128)
+        let y_black = vec![16u8; 4 * 4];
+        nv12_to_bgra(4, 4, 4, 4, &y_black, &uv_neutral, &mut bgra).unwrap();
+        for px in bgra.chunks_exact(4) {
+            assert_eq!(px, &[0, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn cpu_presenter_dirty_rect_updates_only_modified_region() {
+        let mut cpu = CpuPresenter::new();
+        // Initial 4x4 frame filled with 0x11
+        let frame1 = FrameSurface::BgraDirty {
+            width: 4,
+            height: 4,
+            stride: 16,
+            data: Arc::from(vec![0x11u8; 4 * 4 * 4]),
+            dirty_rects: vec![],
+        };
+        assert_eq!(cpu.update_framebuffer(&frame1).unwrap(), 1);
+        assert!(cpu.framebuffer().iter().all(|&b| b == 0x11));
+
+        // Update only pixel (1, 1) to 0xAA via dirty rect
+        let mut data2 = vec![0x00u8; 4 * 4 * 4];
+        let off = (1 * 4 + 1) * 4;
+        data2[off..off + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        let frame2 = FrameSurface::BgraDirty {
+            width: 4,
+            height: 4,
+            stride: 16,
+            data: Arc::from(data2),
+            dirty_rects: vec![DirtyRect::new(1, 1, 1, 1)],
+        };
+        assert_eq!(cpu.update_framebuffer(&frame2).unwrap(), 1);
+        // Modified pixel updated, untouched pixels preserved!
+        assert_eq!(&cpu.framebuffer()[off..off + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+        assert_eq!(&cpu.framebuffer()[0..4], &[0x11, 0x11, 0x11, 0x11]);
+    }
+
+    #[test]
+    fn presenter_creation_and_runtime_backend_switch() {
+        let mut presenter = Win32ViewportPresenter::new(GpuDeviceConfig::default());
+        println!(
+            "Initial backend: {:?}, adapter: {:?}",
+            presenter.active_backend(),
+            presenter.adapter_info()
+        );
+
+        if presenter.active_backend() == ActiveRenderBackend::D3d11 {
+            let handle = presenter
+                .device_handle()
+                .expect("D3D11 backend must expose shared D3d11DeviceHandle");
+            assert_ne!(handle.addr(), 0);
+            assert!(presenter.d3d11_device().is_some());
+        }
+
+        // Switch to ForceCpu at runtime
+        let active = presenter
+            .set_backend(RenderBackend::ForceCpu)
+            .expect("set_backend(ForceCpu) should succeed");
+        assert_eq!(active, ActiveRenderBackend::Cpu);
+        assert_eq!(presenter.active_backend(), ActiveRenderBackend::Cpu);
+        assert!(presenter.device_handle().is_none());
+        assert!(presenter.adapter_info().is_none());
+
+        // Switch back to AutoD3d11
+        let active_back = presenter
+            .set_backend(RenderBackend::AutoD3d11)
+            .expect("set_backend(AutoD3d11) should succeed");
+        assert_eq!(active_back, presenter.active_backend());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn end_to_end_hwnd_d3d11_and_cpu_present_smoke() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("RdpRenderTestParent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .expect("CreateWindowExW test parent");
+
+        let mut presenter = Win32ViewportPresenter::new(GpuDeviceConfig::default());
+        let child = presenter
+            .attach(
+                RawHwnd::from_raw(parent.0 as isize),
+                ViewportRect::new(0, 0, 320, 240),
+            )
+            .expect("attach should create child HWND");
+        assert!(!child.is_null());
+        assert_eq!(presenter.child_hwnd(), Some(child));
+
+        // Present BGRA dirty-rect frame on active backend (D3D11 on GPU machine)
+        let bgra = FrameSurface::BgraDirty {
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            data: Arc::from(vec![0x80u8; 64 * 64 * 4]),
+            dirty_rects: vec![DirtyRect::new(8, 8, 16, 16)],
+        };
+        let stats1 = presenter
+            .present(bgra.clone())
+            .expect("present BGRA on active backend");
+        assert_eq!(stats1.frame_width, 64);
+        assert_eq!(stats1.frame_height, 64);
+
+        // Present NV12 frame on active backend (exercises HLSL NV12 shader on D3D11)
+        let nv12 = FrameSurface::Nv12 {
+            width: 64,
+            height: 64,
+            y_stride: 64,
+            uv_stride: 64,
+            y_plane: Arc::from(vec![180u8; 64 * 64]),
+            uv_plane: Arc::from(vec![128u8; 64 * 32]),
+        };
+        let stats2 = presenter
+            .present(nv12.clone())
+            .expect("present NV12 on active backend");
+        assert_eq!(stats2.frame_width, 64);
+
+        // Resize + airspace hide/show
+        presenter
+            .set_bounds(ViewportRect::new(10, 10, 400, 300))
+            .expect("set_bounds");
+        presenter.set_visible(false).expect("hide");
+        presenter.set_visible(true).expect("show");
+
+        // Runtime switch to ForceCpu and present both BGRA + NV12
+        let active = presenter
+            .set_backend(RenderBackend::ForceCpu)
+            .expect("switch to ForceCpu");
+        assert_eq!(active, ActiveRenderBackend::Cpu);
+        let stats3 = presenter.present(bgra).expect("present BGRA on CPU");
+        assert_eq!(stats3.backend, ActiveRenderBackend::Cpu);
+        let stats4 = presenter.present(nv12).expect("present NV12 on CPU");
+        assert_eq!(stats4.backend, ActiveRenderBackend::Cpu);
+
+        presenter.detach().expect("detach");
+        assert!(presenter.child_hwnd().is_none());
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hwnd_host_starts_hidden_and_detects_creator_thread() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindowVisible, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("RdpHostVisTestParent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .expect("CreateWindowExW test parent");
+
+        let host = HwndHost::create(
+            RawHwnd::from_raw(parent.0 as isize),
+            ViewportRect::new(0, 0, 160, 120),
+            ScaleMode::Fit,
+            160,
+            120,
+            None,
+        )
+        .expect("HwndHost::create");
+
+        assert!(
+            unsafe { !IsWindowVisible(host.hwnd()).as_bool() },
+            "HwndHost::create must not include WS_VISIBLE"
+        );
+        assert!(host.is_on_creator_thread());
+
+        let host = std::sync::Arc::new(host);
+        let host_bg = std::sync::Arc::clone(&host);
+        let on_creator_in_worker = std::thread::spawn(move || host_bg.is_on_creator_thread())
+            .join()
+            .expect("worker join");
+        assert!(!on_creator_in_worker);
+
+        drop(host);
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dirty_while_hidden_and_clamped_empty_dirty_rects() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("RdpDirtyHiddenTestParent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .expect("CreateWindowExW test parent");
+
+        let mut presenter = Win32ViewportPresenter::new(GpuDeviceConfig::default());
+        presenter
+            .attach(
+                RawHwnd::from_raw(parent.0 as isize),
+                ViewportRect::new(0, 0, 160, 120),
+            )
+            .expect("attach");
+
+        // Present an initial 8x8 frame so the upload texture exists (not recreated).
+        let init_bgra = FrameSurface::BgraDirty {
+            width: 8,
+            height: 8,
+            stride: 32,
+            data: Arc::from(vec![0x11u8; 8 * 8 * 4]),
+            dirty_rects: vec![],
+        };
+        assert_eq!(presenter.present(init_bgra).expect("present init").dirty_rect_count, 1);
+
+        // Out-of-bounds dirty rect clamps to empty and skips draw_and_present (dirty_rect_count == 0).
+        let oob_bgra = FrameSurface::BgraDirty {
+            width: 8,
+            height: 8,
+            stride: 32,
+            data: Arc::from(vec![0x55u8; 8 * 8 * 4]),
+            dirty_rects: vec![DirtyRect::new(100, 100, 4, 4)],
+        };
+        let stats_oob = presenter.present(oob_bgra).expect("present oob");
+        assert_eq!(stats_oob.dirty_rect_count, 0);
+
+        // Hide, present two disjoint dirty rects, then show -> CPU framebuffer has both.
+        presenter.set_visible(false).expect("hide");
+        let mut buf1 = vec![0u8; 8 * 8 * 4];
+        buf1[0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        presenter
+            .present(FrameSurface::BgraDirty {
+                width: 8,
+                height: 8,
+                stride: 32,
+                data: Arc::from(buf1),
+                dirty_rects: vec![DirtyRect::new(0, 0, 1, 1)],
+            })
+            .expect("present hidden 1");
+
+        let mut buf2 = vec![0u8; 8 * 8 * 4];
+        let off2 = (2 * 8 + 3) * 4;
+        buf2[off2..off2 + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        presenter
+            .present(FrameSurface::BgraDirty {
+                width: 8,
+                height: 8,
+                stride: 32,
+                data: Arc::from(buf2),
+                dirty_rects: vec![DirtyRect::new(3, 2, 1, 1)],
+            })
+            .expect("present hidden 2");
+
+        assert_eq!(&presenter.cpu.framebuffer()[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(
+            &presenter.cpu.framebuffer()[off2..off2 + 4],
+            &[0xAA, 0xBB, 0xCC, 0xFF]
+        );
+
+        presenter.set_visible(true).expect("show");
+
+        // Exercise hardware cursor updates on attached HWND
+        presenter.set_pointer(PointerUpdate::Bitmap {
+            width: 4,
+            height: 4,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            rgba: Arc::from(vec![0xFFu8; 4 * 4 * 4]),
+        });
+        presenter.set_pointer(PointerUpdate::Hidden);
+        presenter.set_pointer(PointerUpdate::Position { x: 10, y: 10 });
+        presenter.set_pointer(PointerUpdate::Default);
+
+        presenter.detach().expect("detach");
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+}

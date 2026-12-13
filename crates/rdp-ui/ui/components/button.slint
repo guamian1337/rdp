@@ -1,0 +1,122 @@
+import { Theme } from "../theme.slint";
+import { VectorIcon } from "icon.slint";
+
+export component FluentButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> icon: "";
+    // "primary", "secondary", "subtle", "danger"
+    in property <string> variant: "secondary";
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    callback clicked();
+
+    property <bool> is-primary: variant == "primary";
+    property <bool> is-danger: variant == "danger";
+    property <bool> is-subtle: variant == "subtle";
+
+    height: compact ? 28px : 34px;
+    border-radius: Theme.radius-sm;
+    border-width: is-subtle ? (active ? 1px : 0px) : 1px;
+    border-color: !enabled ? Theme.border-subtle
+        : is-primary ? Theme.accent
+        : is-danger ? Theme.danger
+        : active ? Theme.accent-border
+        : Theme.border-subtle;
+    background: !enabled ? Theme.bg-surface-elevated
+        : is-primary ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : is-danger ? (ta.pressed ? Theme.danger-hover : ta.has-hover ? Theme.danger-hover : Theme.danger-soft)
+        : is-subtle ? (active ? Theme.accent-soft : ta.pressed ? Theme.bg-surface-active : ta.has-hover ? Theme.bg-surface-hover : transparent)
+        : (active ? Theme.accent-soft : ta.pressed ? Theme.bg-surface-active : ta.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated);
+
+    opacity: enabled ? 1.0 : 0.5;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 10px : 14px;
+        padding-right: compact ? 10px : 14px;
+        spacing: 6px;
+        alignment: center;
+
+        if icon != "": VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon;
+                icon-size: compact ? 13px : 14px;
+                icon-color: is-primary ? Theme.accent-fg
+                    : is-danger ? (ta.has-hover ? #ffffff : Theme.danger)
+                    : active ? Theme.accent
+                    : Theme.text-primary;
+            }
+        }
+
+        if label != "": Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: compact ? 12px : 13px;
+            font-weight: is-primary ? 600 : 500;
+            color: is-primary ? Theme.accent-fg
+                : is-danger ? (ta.has-hover ? #ffffff : Theme.danger)
+                : active ? Theme.accent
+                : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon: "monitor";
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> size: 30px;
+    callback clicked();
+
+    width: label == "" ? size : self.preferred-width;
+    height: size;
+    border-radius: Theme.radius-sm;
+    border-width: active ? 1px : 0px;
+    border-color: Theme.accent-border;
+    background: !enabled ? transparent
+        : active ? Theme.accent-soft
+        : ta.pressed ? Theme.bg-surface-active
+        : ta.has-hover ? Theme.bg-surface-hover
+        : transparent;
+    opacity: enabled ? 1.0 : 0.45;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: label == "" ? 0px : 8px;
+        padding-right: label == "" ? 0px : 8px;
+        spacing: 6px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon;
+                icon-size: 15px;
+                icon-color: active ? Theme.accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            }
+        }
+
+        if label != "": Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 12px;
+            font-weight: 500;
+            color: active ? Theme.accent : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}

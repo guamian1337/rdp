@@ -1,0 +1,261 @@
+// Clean vector icon set rendered via Slint Path SVG commands (24x24 viewBox).
+// Zero dependency on emoji or system icon fonts; crisp on pure-CPU software renderer.
+
+export component VectorIcon inherits Rectangle {
+    in property <string> name: "monitor";
+    in property <color> icon-color: #eef2f7;
+    in property <length> icon-size: 16px;
+    in property <length> stroke-size: 1.75px;
+
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    // monitor (Remote Desktop)
+    if name == "monitor": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 3 5 C 3 3.9 3.9 3 5 3 L 19 3 C 20.1 3 21 3.9 21 5 L 21 15 C 21 16.1 20.1 17 19 17 L 5 17 C 3.9 17 3 16.1 3 15 Z M 8 21 L 16 21 M 12 17 L 12 21";
+    }
+
+    // bookmark / profiles
+    if name == "bookmark" || name == "profiles": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 6 4 C 6 2.9 6.9 2 8 2 L 16 2 C 17.1 2 18 2.9 18 4 L 18 21 L 12 17 L 6 21 Z";
+    }
+
+    // grid / toolbox / extensions
+    if name == "grid" || name == "extensions" || name == "toolbox": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 3 3 L 10 3 L 10 10 L 3 10 Z M 14 3 L 21 3 L 21 10 L 14 10 Z M 14 14 L 21 14 L 21 21 L 14 21 Z M 3 14 L 10 14 L 10 21 L 3 21 Z";
+    }
+
+    // activity / diagnostics
+    if name == "activity" || name == "diagnostics": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 22 12 L 18 12 L 15 21 L 9 3 L 6 12 L 2 12";
+    }
+
+    // sliders / settings
+    if name == "sliders" || name == "settings": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 20 18 M 8 4 L 8 8 M 16 10 L 16 14 M 10 16 L 10 20";
+    }
+
+    // play / connect
+    if name == "play": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.icon-color;
+        commands: "M 6 4 L 20 12 L 6 20 Z";
+    }
+
+    // power / disconnect
+    if name == "power" || name == "stop": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 2 L 12 12 M 18.36 6.64 A 9 9 0 1 1 5.64 6.64";
+    }
+
+    // shield / ctrl+alt+del
+    if name == "shield": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 2 L 20 5 L 20 11 C 20 16.5 16.5 20.5 12 22 C 7.5 20.5 4 16.5 4 11 L 4 5 Z";
+    }
+
+    // maximize / fullscreen
+    if name == "maximize": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 8 3 L 5 3 C 3.9 3 3 3.9 3 5 L 3 8 M 16 3 L 19 3 C 20.1 3 21 3.9 21 5 L 21 8 M 21 16 L 21 19 C 21 20.1 20.1 21 19 21 L 16 21 M 8 21 L 5 21 C 3.9 21 3 20.1 3 19 L 3 16";
+    }
+
+    // sidebar collapse/expand
+    if name == "sidebar": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 3 5 C 3 3.9 3.9 3 5 3 L 19 3 C 20.1 3 21 3.9 21 5 L 21 19 C 21 20.1 20.1 21 19 21 L 5 21 C 3.9 21 3 20.1 3 19 Z M 9 3 L 9 21";
+    }
+
+    // sun (light theme)
+    if name == "sun": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 Z M 12 2 L 12 4 M 12 20 L 12 22 M 4.93 4.93 L 6.34 6.34 M 17.66 17.66 L 19.07 19.07 M 2 12 L 4 12 M 20 12 L 22 12 M 6.34 17.66 L 4.93 19.07 M 19.07 4.93 L 17.66 6.34";
+    }
+
+    // moon (dark theme)
+    if name == "moon": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 21 12.79 A 9 9 0 1 1 11.21 3 A 7 7 0 0 0 21 12.79 Z";
+    }
+
+    // plus
+    if name == "plus": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        commands: "M 12 5 L 12 19 M 5 12 L 19 12";
+    }
+
+    // trash
+    if name == "trash": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 3 6 L 21 6 M 8 6 L 8 4 C 8 3.4 8.4 3 9 3 L 15 3 C 15.6 3 16 3.4 16 4 L 16 6 M 19 6 L 18 20 C 18 20.6 17.6 21 17 21 L 7 21 C 6.4 21 6 20.6 6 20 L 5 6";
+    }
+
+    // search
+    if name == "search": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 11 4 A 7 7 0 1 0 11 18 A 7 7 0 1 0 11 4 Z M 20 20 L 16.2 16.2";
+    }
+
+    // cpu / chip
+    if name == "cpu": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 6 6 L 18 6 L 18 18 L 6 18 Z M 9 9 L 15 9 L 15 15 L 9 15 Z M 9 2 L 9 6 M 15 2 L 15 6 M 9 18 L 9 22 M 15 18 L 15 22 M 2 9 L 6 9 M 2 15 L 6 15 M 18 9 L 22 9 M 18 15 L 22 15";
+    }
+
+    // terminal / tool
+    if name == "terminal": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 4 17 L 10 11 L 4 5 M 12 19 L 20 19";
+    }
+
+    // folder / files
+    if name == "folder": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 3 6 C 3 4.9 3.9 4 5 4 L 9 4 L 11 7 L 19 7 C 20.1 7 21 7.9 21 9 L 21 18 C 21 19.1 20.1 20 19 20 L 5 20 C 3.9 20 3 19.1 3 18 Z";
+    }
+
+    // globe / network
+    if name == "globe": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 Z M 2 12 L 22 12 M 12 2 C 14.5 5 16 8.5 16 12 C 16 15.5 14.5 19 12 22 C 9.5 19 8 15.5 8 12 C 8 8.5 9.5 5 12 2 Z";
+    }
+
+    // chart / hud
+    if name == "chart": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 4 20 L 20 20 M 7 16 L 7 11 M 12 16 L 12 6 M 17 16 L 17 9";
+    }
+
+    // fallback cube / module icon for any custom module icon name
+    if name != "monitor" && name != "bookmark" && name != "profiles" && name != "grid" && name != "extensions" && name != "toolbox" && name != "activity" && name != "diagnostics" && name != "sliders" && name != "settings" && name != "play" && name != "power" && name != "stop" && name != "shield" && name != "maximize" && name != "sidebar" && name != "sun" && name != "moon" && name != "plus" && name != "trash" && name != "search" && name != "cpu" && name != "terminal" && name != "folder" && name != "globe" && name != "chart": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: root.stroke-size;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 2 L 21 7 L 21 17 L 12 22 L 3 17 L 3 7 Z M 12 22 L 12 12 M 21 7 L 12 12 L 3 7";
+    }
+}

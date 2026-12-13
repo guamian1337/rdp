@@ -1,0 +1,88 @@
+import { Theme } from "../theme.slint";
+
+// Status pill with semantic colored dot.
+// status-kind: 0=neutral/disconnected, 1=connecting/warning, 2=connected/success, 3=reconnecting/warning, 4=error/danger
+export component StatusBadge inherits Rectangle {
+    in property <string> text: "未连接";
+    in property <int> status-kind: 0;
+
+    height: 24px;
+    border-radius: Theme.radius-pill;
+    background: status-kind == 2 ? Theme.success-soft
+        : (status-kind == 1 || status-kind == 3) ? Theme.warning-soft
+        : status-kind == 4 ? Theme.danger-soft
+        : Theme.bg-surface-elevated;
+    border-width: 1px;
+    border-color: status-kind == 2 ? Theme.success
+        : (status-kind == 1 || status-kind == 3) ? Theme.warning
+        : status-kind == 4 ? Theme.danger
+        : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: status-kind == 2 ? Theme.success
+                    : (status-kind == 1 || status-kind == 3) ? Theme.warning
+                    : status-kind == 4 ? Theme.danger
+                    : Theme.text-muted;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-family: Theme.font-ui;
+            font-size: 11.5px;
+            font-weight: 600;
+            color: status-kind == 2 ? Theme.success
+                : (status-kind == 1 || status-kind == 3) ? Theme.warning
+                : status-kind == 4 ? Theme.danger
+                : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Compact metadata chip (e.g. "EGFX", "D3D11", "iGPU", "H.264")
+export component TagPill inherits Rectangle {
+    in property <string> text: "";
+    // "neutral", "accent", "success", "warning", "danger"
+    in property <string> tone: "neutral";
+    in property <bool> mono: false;
+
+    height: 20px;
+    border-radius: Theme.radius-xs;
+    background: tone == "accent" ? Theme.accent-soft
+        : tone == "success" ? Theme.success-soft
+        : tone == "warning" ? Theme.warning-soft
+        : tone == "danger" ? Theme.danger-soft
+        : Theme.bg-surface-elevated;
+    border-width: 1px;
+    border-color: tone == "accent" ? Theme.accent-border : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-family: mono ? Theme.font-mono : Theme.font-ui;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: tone == "accent" ? Theme.accent
+                : tone == "success" ? Theme.success
+                : tone == "warning" ? Theme.warning
+                : tone == "danger" ? Theme.danger
+                : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,38 @@
+import { Theme } from "../theme.slint";
+
+export component SurfaceCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <length> card-padding: 16px;
+
+    border-radius: Theme.radius-md;
+    background: Theme.bg-surface;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: root.card-padding;
+        spacing: 12px;
+
+        if root.title != "": VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-family: Theme.font-ui;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                font-family: Theme.font-ui;
+                font-size: 12px;
+                color: Theme.text-muted;
+            }
+        }
+
+        @children
+    }
+}

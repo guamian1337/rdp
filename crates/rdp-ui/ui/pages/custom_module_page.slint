@@ -1,0 +1,123 @@
+import { Theme } from "../theme.slint";
+import { VectorIcon } from "../components/icon.slint";
+import { TagPill } from "../components/badge.slint";
+import { FluentButton } from "../components/button.slint";
+import { SurfaceCard } from "../components/card.slint";
+
+// Dedicated host view when a dynamically registered custom non-RDP module
+// (AppModuleId::Custom(id)) is active in the Workbench Shell.
+export component CustomModulePage inherits VerticalLayout {
+    in property <string> module-id: "";
+    in property <string> module-title: "自定义模块";
+    in property <string> module-subtitle: "";
+    in property <string> module-description: "";
+    in property <string> module-icon: "grid";
+    in property <string> module-status: "已就绪";
+
+    callback back-to-extensions();
+    callback trigger-module-action(string);
+
+    padding: 20px;
+    spacing: 16px;
+
+    HorizontalLayout {
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 42px;
+                    height: 42px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.accent-soft;
+                    border-width: 1px;
+                    border-color: Theme.accent-border;
+
+                    VectorIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: root.module-icon;
+                        icon-size: 20px;
+                        icon-color: Theme.accent;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                alignment: center;
+                Text {
+                    text: root.module-title;
+                    font-family: Theme.font-ui;
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: root.module-subtitle != "" ? root.module-subtitle : ("扩展模块 ID: " + root.module-id);
+                    font-family: Theme.font-ui;
+                    font-size: 12.5px;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                TagPill {
+                    text: root.module-status;
+                    tone: "success";
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    label: "返回工具箱";
+                    icon: "grid";
+                    variant: "secondary";
+                    compact: true;
+                    clicked => { root.back-to-extensions(); }
+                }
+            }
+        }
+    }
+
+    SurfaceCard {
+        vertical-stretch: 1;
+        title: "独立模块工作区";
+        subtitle: "原生 RDP 子窗口已自动隐藏，当前页面完全由 Slint 纯 CPU 引擎托管";
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 16px;
+            alignment: start;
+
+            Text {
+                text: root.module-description != "" ? root.module-description : "此模块已通过 ModuleDescriptor 注册到工作台导航系统，可独立扩展业务视图与命令回调。";
+                font-family: Theme.font-ui;
+                font-size: 13px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                FluentButton {
+                    label: "执行模块默认动作";
+                    icon: "play";
+                    variant: "primary";
+                    clicked => { root.trigger-module-action(root.module-id); }
+                }
+            }
+        }
+    }
+}

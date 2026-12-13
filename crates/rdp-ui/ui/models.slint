@@ -1,0 +1,61 @@
+// Shared data structures exchanged between Rust (WorkbenchUi) and Slint (AppWindow).
+
+export struct NavModuleItem {
+    id: string,
+    title: string,
+    subtitle: string,
+    icon: string,
+    badge: string,
+    requires-native-viewport: bool,
+    is-bottom: bool,
+    is-custom: bool,
+    enabled: bool,
+    description: string,
+}
+
+export struct ProfileItem {
+    id: string,
+    name: string,
+    host: string,
+    port: int,
+    username: string,
+    password: string,
+    domain: string,
+    width: int,
+    height: int,
+    enable-egfx: bool,
+    prefer-hw-decode: bool,
+    accept-invalid-certs: bool,
+    scale-mode: int,      // 0 = Fit, 1 = Original (1:1), 2 = Stretch
+    render-backend: int,  // 0 = AutoD3d11, 1 = ForceCpu
+}
+
+export struct ExtensionToolItem {
+    id: string,
+    title: string,
+    subtitle: string,
+    category: string,
+    icon: string,
+    version: string,
+    badge: string,
+    description: string,
+    status: string,
+    enabled: bool,
+    pinned-to-rail: bool,
+}
+
+export struct LogEntryItem {
+    timestamp: string,
+    level: string,   // "INFO", "WARN", "ERROR", "DEBUG"
+    source: string,
+    message: string,
+}
+
+export struct SessionTabItem {
+    id: string,
+    title: string,
+    host-label: string,
+    status: int,
+    status-text: string,
+    active: bool,
+}

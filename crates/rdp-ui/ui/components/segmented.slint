@@ -1,0 +1,185 @@
+import { Theme } from "../theme.slint";
+
+export component SegmentedControl2 inherits Rectangle {
+    in property <string> option-0: "Option A";
+    in property <string> option-1: "Option B";
+    in-out property <int> current-index: 0;
+    in property <bool> compact: true;
+    callback selected(int);
+
+    height: compact ? 28px : 32px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            border-radius: Theme.radius-xs;
+            background: current-index == 0 ? Theme.accent-soft : (ta0.has-hover ? Theme.bg-surface-hover : transparent);
+            border-width: current-index == 0 ? 1px : 0px;
+            border-color: Theme.accent-border;
+            ta0 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.current-index != 0 {
+                        root.current-index = 0;
+                        root.selected(0);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: compact ? 8px : 12px;
+                padding-right: compact ? 8px : 12px;
+                alignment: center;
+                Text {
+                    text: root.option-0;
+                    font-family: Theme.font-ui;
+                    font-size: compact ? 11.5px : 12.5px;
+                    font-weight: current-index == 0 ? 600 : 400;
+                    color: current-index == 0 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            border-radius: Theme.radius-xs;
+            background: current-index == 1 ? Theme.accent-soft : (ta1.has-hover ? Theme.bg-surface-hover : transparent);
+            border-width: current-index == 1 ? 1px : 0px;
+            border-color: Theme.accent-border;
+            ta1 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.current-index != 1 {
+                        root.current-index = 1;
+                        root.selected(1);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: compact ? 8px : 12px;
+                padding-right: compact ? 8px : 12px;
+                alignment: center;
+                Text {
+                    text: root.option-1;
+                    font-family: Theme.font-ui;
+                    font-size: compact ? 11.5px : 12.5px;
+                    font-weight: current-index == 1 ? 600 : 400;
+                    color: current-index == 1 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component SegmentedControl3 inherits Rectangle {
+    in property <string> option-0: "自适应";
+    in property <string> option-1: "1:1";
+    in property <string> option-2: "拉伸";
+    in-out property <int> current-index: 0;
+    in property <bool> compact: true;
+    callback selected(int);
+
+    height: compact ? 28px : 32px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            border-radius: Theme.radius-xs;
+            background: current-index == 0 ? Theme.accent-soft : (ta0.has-hover ? Theme.bg-surface-hover : transparent);
+            border-width: current-index == 0 ? 1px : 0px;
+            border-color: Theme.accent-border;
+            ta0 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.current-index != 0 {
+                        root.current-index = 0;
+                        root.selected(0);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: compact ? 8px : 12px;
+                padding-right: compact ? 8px : 12px;
+                alignment: center;
+                Text {
+                    text: root.option-0;
+                    font-family: Theme.font-ui;
+                    font-size: compact ? 11.5px : 12.5px;
+                    font-weight: current-index == 0 ? 600 : 400;
+                    color: current-index == 0 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            border-radius: Theme.radius-xs;
+            background: current-index == 1 ? Theme.accent-soft : (ta1.has-hover ? Theme.bg-surface-hover : transparent);
+            border-width: current-index == 1 ? 1px : 0px;
+            border-color: Theme.accent-border;
+            ta1 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.current-index != 1 {
+                        root.current-index = 1;
+                        root.selected(1);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: compact ? 8px : 12px;
+                padding-right: compact ? 8px : 12px;
+                alignment: center;
+                Text {
+                    text: root.option-1;
+                    font-family: Theme.font-ui;
+                    font-size: compact ? 11.5px : 12.5px;
+                    font-weight: current-index == 1 ? 600 : 400;
+                    color: current-index == 1 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            border-radius: Theme.radius-xs;
+            background: current-index == 2 ? Theme.accent-soft : (ta2.has-hover ? Theme.bg-surface-hover : transparent);
+            border-width: current-index == 2 ? 1px : 0px;
+            border-color: Theme.accent-border;
+            ta2 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.current-index != 2 {
+                        root.current-index = 2;
+                        root.selected(2);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: compact ? 8px : 12px;
+                padding-right: compact ? 8px : 12px;
+                alignment: center;
+                Text {
+                    text: root.option-2;
+                    font-family: Theme.font-ui;
+                    font-size: compact ? 11.5px : 12.5px;
+                    font-weight: current-index == 2 ? 600 : 400;
+                    color: current-index == 2 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

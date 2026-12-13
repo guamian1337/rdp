@@ -1,0 +1,301 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { LogEntryItem } from "../models.slint";
+import { FluentButton } from "../components/button.slint";
+import { TagPill } from "../components/badge.slint";
+import { SurfaceCard } from "../components/card.slint";
+
+component MetricTile inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <string> subtext: "";
+    in property <string> badge-text: "";
+    in property <string> badge-tone: "neutral";
+
+    border-radius: Theme.radius-md;
+    background: Theme.bg-surface;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    height: 108px;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: root.label;
+                font-family: Theme.font-ui;
+                font-size: 12px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            if root.badge-text != "": TagPill {
+                text: root.badge-text;
+                tone: root.badge-tone;
+                mono: true;
+            }
+        }
+
+        Text {
+            text: root.value;
+            font-family: Theme.font-mono;
+            font-size: 20px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.subtext;
+            font-family: Theme.font-mono;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+    }
+}
+
+export component DiagnosticsPage inherits VerticalLayout {
+    // Live metrics
+    in property <string> active-backend-label: "D3D11";
+    in property <bool> active-backend-is-gpu: true;
+    in property <string> gpu-adapter-name: "未初始化";
+    in property <bool> gpu-is-integrated: true;
+    in property <string> gpu-vram-text: "0 MB VRAM / 0 MB Shared";
+
+    in property <string> fps-text: "0.0";
+    in property <string> present-ms-text: "0.00 ms";
+    in property <int> dirty-rect-count: 0;
+    in property <string> surface-kind-text: "BgraDirty";
+
+    in property <bool> egfx-active: false;
+    in property <bool> hw-decode-active: false;
+    in property <string> resolution-text: "1920×1080";
+    in property <string> bandwidth-text: "0 kbps";
+
+    in property <string> process-cpu-text: "0.0%";
+    in property <string> process-mem-text: "0 MB";
+    in property <string> frames-summary-text: "0 presented / 0 dropped";
+
+    in property <[LogEntryItem]> logs;
+    in property <string> log-file-path: "";
+
+    callback clear-logs-requested();
+    callback open-log-dir-requested();
+
+    padding: 20px;
+    spacing: 16px;
+
+    // Header
+    HorizontalLayout {
+        alignment: space-between;
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: "性能与诊断";
+                font-family: Theme.font-ui;
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "实时监控呈现管线、GPU/iGPU 适配器、EGFX 编解码与进程资源占用";
+                font-family: Theme.font-ui;
+                font-size: 12.5px;
+                color: Theme.text-muted;
+            }
+        }
+    }
+
+    // 4 KPI Cards Row
+    HorizontalLayout {
+        spacing: 12px;
+
+        MetricTile {
+            horizontal-stretch: 1;
+            label: "渲染呈现后端";
+            value: root.active-backend-label;
+            subtext: root.gpu-adapter-name;
+            badge-text: root.active-backend-is-gpu ? (root.gpu-is-integrated ? "iGPU" : "dGPU") : "FALLBACK";
+            badge-tone: root.active-backend-is-gpu ? "accent" : "warning";
+        }
+
+        MetricTile {
+            horizontal-stretch: 1;
+            label: "帧率与呈现耗时";
+            value: root.fps-text + " FPS";
+            subtext: "Present " + root.present-ms-text + " · " + root.dirty-rect-count + " dirty rects";
+            badge-text: root.surface-kind-text;
+            badge-tone: "neutral";
+        }
+
+        MetricTile {
+            horizontal-stretch: 1;
+            label: "协议与视频解码";
+            value: root.egfx-active ? "EGFX H.264" : "FastPath";
+            subtext: root.resolution-text + " · " + root.bandwidth-text;
+            badge-text: root.hw-decode-active ? "D3D11VA HW" : "CPU SW";
+            badge-tone: root.hw-decode-active ? "success" : "neutral";
+        }
+
+        MetricTile {
+            horizontal-stretch: 1;
+            label: "进程资源占用";
+            value: root.process-cpu-text + " CPU";
+            subtext: root.process-mem-text + " RAM · " + root.frames-summary-text;
+            badge-text: "Slint CPU UI";
+            badge-tone: "accent";
+        }
+    }
+
+    // Adapter & Pipeline Detail Bar
+    SurfaceCard {
+        card-padding: 12px;
+
+        HorizontalLayout {
+            spacing: 24px;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "DXGI 适配器"; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; }
+                Text { text: root.gpu-adapter-name; font-family: Theme.font-mono; font-size: 12.5px; color: Theme.text-primary; }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "显存 / 共享内存"; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; }
+                Text { text: root.gpu-vram-text; font-family: Theme.font-mono; font-size: 12.5px; color: Theme.text-primary; }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "累计呈现统计"; font-family: Theme.font-ui; font-size: 11px; color: Theme.text-muted; }
+                Text { text: root.frames-summary-text; font-family: Theme.font-mono; font-size: 12.5px; color: Theme.text-primary; }
+            }
+        }
+    }
+
+    // Event Log Stream
+    SurfaceCard {
+        vertical-stretch: 1;
+        card-padding: 12px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "实时事件日志";
+                    font-family: Theme.font-ui;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: root.log-file-path != "" ? "持久化日志文件: " + root.log-file-path : "记录会话连接、GPU 适配器选择、后端降级与扩展模块事件";
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    FluentButton {
+                        label: "打开日志目录";
+                        icon: "folder";
+                        variant: "subtle";
+                        compact: true;
+                        clicked => { root.open-log-dir-requested(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    FluentButton {
+                        label: "清空日志";
+                        icon: "trash";
+                        variant: "subtle";
+                        compact: true;
+                        clicked => { root.clear-logs-requested(); }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius-sm;
+            background: Theme.bg-input;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    for entry in root.logs: HorizontalLayout {
+                        spacing: 8px;
+                        height: 22px;
+
+                        Text {
+                            width: 68px;
+                            text: entry.timestamp;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 44px;
+                            text: entry.level;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: entry.level == "ERROR" ? Theme.danger
+                                : entry.level == "WARN" ? Theme.warning
+                                : entry.level == "DEBUG" ? Theme.text-muted
+                                : Theme.accent;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 96px;
+                            text: "[" + entry.source + "]";
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: entry.message;
+                            font-family: Theme.font-mono;
+                            font-size: 11.5px;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
