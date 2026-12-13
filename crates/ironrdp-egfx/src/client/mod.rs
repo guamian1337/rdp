@@ -434,6 +434,17 @@ pub trait GraphicsPipelineHandler: Send {
         false
     }
 
+    /// Returns `true` if this handler wants direct BGRA patches via [`Self::on_bgra_patches`].
+    fn wants_bgra_patches(&self) -> bool {
+        false
+    }
+
+    /// Borrows a reusable `Vec<u8>` buffer with capacity for at least `needed_bytes` so
+    /// [`Self::on_bgra_patches`] receives pre-pooled memory without intermediate copies.
+    fn take_bgra_patch_buffer(&mut self, needed_bytes: usize) -> Vec<u8> {
+        Vec::with_capacity(needed_bytes)
+    }
+
     /// Called on AVC444 updates when the target surface is mapped at `(0, 0)` on the output,
     /// passing tightly packed BGRA patches. Return `true` to skip `Compositor` / `DecodedImage`.
     fn on_bgra_patches(
@@ -441,7 +452,7 @@ pub trait GraphicsPipelineHandler: Send {
         _surface_id: u16,
         _output_w: u32,
         _output_h: u32,
-        _patches: &[(ExclusiveRectangle, Vec<u8>)],
+        _patches: Vec<(ExclusiveRectangle, Vec<u8>)>,
     ) -> bool {
         false
     }
@@ -2092,16 +2103,26 @@ impl GraphicsPipelineClient {
         }
 
         let (out_w, out_h) = self.compositor.output_dimensions();
-        if is_mapped_origin && out_w > 0 && out_h > 0 && !clipped_rects.is_empty() {
-            let bgra_patches: Vec<(ExclusiveRectangle, Vec<u8>)> = clipped_rects
-                .iter()
-                .map(|r| (r.clone(), frame.to_bgra(r)))
-                .collect();
+        if is_mapped_origin
+            && out_w > 0
+            && out_h > 0
+            && !clipped_rects.is_empty()
+            && self.handler.wants_bgra_patches()
+        {
+            let mut bgra_patches = Vec::with_capacity(clipped_rects.len());
+            for r in &clipped_rects {
+                let pw = usize::from(r.right.saturating_sub(r.left));
+                let ph = usize::from(r.bottom.saturating_sub(r.top));
+                let needed = pw * ph * 4;
+                let mut buf = self.handler.take_bgra_patch_buffer(needed);
+                frame.to_bgra_into(r, &mut buf);
+                bgra_patches.push((r.clone(), buf));
+            }
             if self.handler.on_bgra_patches(
                 surface_id,
                 u32::from(out_w),
                 u32::from(out_h),
-                &bgra_patches,
+                bgra_patches,
             ) {
                 return Ok(());
             }

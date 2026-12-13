@@ -298,12 +298,20 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
         true
     }
 
+    fn wants_bgra_patches(&self) -> bool {
+        self.event_tx.is_some()
+    }
+
+    fn take_bgra_patch_buffer(&mut self, needed_bytes: usize) -> Vec<u8> {
+        self.checkout_patch_buf(needed_bytes)
+    }
+
     fn on_bgra_patches(
         &mut self,
         _surface_id: u16,
         output_w: u32,
         output_h: u32,
-        patches: &[(ExclusiveRectangle, Vec<u8>)],
+        patches: Vec<(ExclusiveRectangle, Vec<u8>)>,
     ) -> bool {
         let Some(tx) = &self.event_tx else {
             return false;
@@ -321,19 +329,19 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
             let h = u32::from(rect.bottom.saturating_sub(rect.top));
             let dirty = DirtyRect::new(x, y, w, h).clamp(output_w, output_h);
             if dirty.is_empty() {
+                let _ = self.patch_tx.try_send(bytes);
                 continue;
             }
             let stride = w.saturating_mul(4);
             let needed = (stride as usize).saturating_mul(dirty.height as usize);
             if bytes.len() < needed {
+                let _ = self.patch_tx.try_send(bytes);
                 continue;
             }
-            let mut buf = self.checkout_patch_buf(needed);
-            buf.extend_from_slice(&bytes[..needed]);
             bgra_patches.push(BgraPatch {
                 rect: dirty,
                 stride,
-                data: FrameBytes::pooled(buf, needed, self.patch_tx.clone()),
+                data: FrameBytes::pooled(bytes, needed, self.patch_tx.clone()),
             });
         }
         if bgra_patches.is_empty() {

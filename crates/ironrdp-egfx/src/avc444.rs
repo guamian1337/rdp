@@ -160,26 +160,13 @@ impl Yuv444Frame {
                 if luma_rows.contains(&row) && luma_left < luma_right {
                     self.y[line + luma_left..line + luma_right].copy_from_slice(&luma[luma_left..luma_right]);
                 }
-                let mut u_chunks = self.u[line + area.left..line + right].chunks_exact_mut(2);
+                let u_dst = &mut self.u[line + area.left..line + right];
                 let u_src = &u[area.left / 2..];
-                for (pair, &val) in u_chunks.by_ref().zip(u_src) {
-                    pair[0] = val;
-                    pair[1] = val;
-                }
-                let rem_idx = (right - area.left) / 2;
-                if let (Some(rem), Some(&val)) = (u_chunks.into_remainder().first_mut(), u_src.get(rem_idx)) {
-                    *rem = val;
-                }
+                upsample_2x_row(u_src, u_dst);
 
-                let mut v_chunks = self.v[line + area.left..line + right].chunks_exact_mut(2);
+                let v_dst = &mut self.v[line + area.left..line + right];
                 let v_src = &v[area.left / 2..];
-                for (pair, &val) in v_chunks.by_ref().zip(v_src) {
-                    pair[0] = val;
-                    pair[1] = val;
-                }
-                if let (Some(rem), Some(&val)) = (v_chunks.into_remainder().first_mut(), v_src.get(rem_idx)) {
-                    *rem = val;
-                }
+                upsample_2x_row(v_src, v_dst);
             }
         }
     }
@@ -206,30 +193,64 @@ impl Yuv444Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self, rect: &ExclusiveRectangle) -> Vec<u8> {
-        self.convert_to_4ch(rect, false)
+        let mut out = Vec::new();
+        self.convert_to_4ch_into(rect, false, &mut out);
+        out
     }
 
     /// Converts `rect` to tightly packed BGRA (for direct Win32/D3D11 presentation)
     /// after the reverse chroma filter of [MS-RDPEGFX] 3.3.8.3.2.
     pub fn to_bgra(&self, rect: &ExclusiveRectangle) -> Vec<u8> {
-        self.convert_to_4ch(rect, true)
+        let mut out = Vec::new();
+        self.convert_to_4ch_into(rect, true, &mut out);
+        out
     }
 
-    fn convert_to_4ch(&self, rect: &ExclusiveRectangle, bgra: bool) -> Vec<u8> {
+    /// Converts `rect` to tightly packed BGRA directly into `out_buf` (reusing its capacity
+    /// without zero-initializing it first).
+    pub fn to_bgra_into(&self, rect: &ExclusiveRectangle, out_buf: &mut Vec<u8>) {
+        self.convert_to_4ch_into(rect, true, out_buf);
+    }
+
+    fn convert_to_4ch_into(&self, rect: &ExclusiveRectangle, bgra: bool, out_buf: &mut Vec<u8>) {
         let right = usize::from(rect.right.min(self.width));
         let bottom = usize::from(rect.bottom.min(self.height));
         let (left, top) = (usize::from(rect.left), usize::from(rect.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            out_buf.clear();
+            return;
         }
         let width = right - left;
-        let mut out_buf = vec![0; width * (bottom - top) * 4];
-        let mut u_row_buf = vec![0u8; width];
-        let mut v_row_buf = vec![0u8; width];
+        let height = bottom - top;
+        let needed = width * height * 4;
+        out_buf.clear();
+        out_buf.reserve(needed);
+
+        let mut u_stack = [0u8; 4096];
+        let mut v_stack = [0u8; 4096];
+        let mut u_heap = Vec::new();
+        let mut v_heap = Vec::new();
+        let (u_row_buf, v_row_buf): (&mut [u8], &mut [u8]) = if width <= 4096 {
+            (&mut u_stack[..width], &mut v_stack[..width])
+        } else {
+            u_heap.resize(width, 0);
+            v_heap.resize(width, 0);
+            (&mut u_heap[..], &mut v_heap[..])
+        };
+
         let row_width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
         let row_stride = row_width_u32.saturating_mul(4);
+        let row_bytes = width * 4;
 
-        for (row, out) in (top..bottom).zip(out_buf.chunks_exact_mut(width * 4)) {
+        // SAFETY: `spare_capacity_mut()[..needed]` is valid for writes of `needed` bytes and
+        // `MaybeUninit<u8>` has identical layout to `u8`. Every row is fully written by
+        // `yuv444_to_bgra`/`yuv444_to_rgba` (or zero-filled on error) before `set_len(needed)`.
+        let out_slice = unsafe {
+            let spare = out_buf.spare_capacity_mut();
+            core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), needed)
+        };
+
+        for (row, out) in (top..bottom).zip(out_slice.chunks_exact_mut(row_bytes)) {
             let line = row * self.stride;
             let luma = &self.y[line + left..line + right];
             let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
@@ -245,25 +266,12 @@ impl Yuv444Frame {
                     col += 1;
                     dst_idx = 1;
                 }
-                let pairs = u[col..]
-                    .chunks_exact(2)
-                    .zip(v[col..].chunks_exact(2))
-                    .zip(u_below[col..].chunks_exact(2).zip(v_below[col..].chunks_exact(2)));
-                for ((u_pair, v_pair), (u_below_pair, v_below_pair)) in pairs {
-                    if dst_idx >= width {
-                        break;
-                    }
-                    u_row_buf[dst_idx] = reverse_filter(u_pair[0], u_pair[1], u_below_pair[0], u_below_pair[1]);
-                    v_row_buf[dst_idx] = reverse_filter(v_pair[0], v_pair[1], v_below_pair[0], v_below_pair[1]);
-                    dst_idx += 1;
-                    if dst_idx >= width {
-                        break;
-                    }
-                    u_row_buf[dst_idx] = u_pair[1];
-                    v_row_buf[dst_idx] = v_pair[1];
-                    dst_idx += 1;
+                let rem_w = width - dst_idx;
+                if rem_w > 0 {
+                    reverse_filter_row(&u[col..], &u_below[col..], &mut u_row_buf[dst_idx..]);
+                    reverse_filter_row(&v[col..], &v_below[col..], &mut v_row_buf[dst_idx..]);
                 }
-                (u_row_buf.as_slice(), v_row_buf.as_slice())
+                (&*u_row_buf, &*v_row_buf)
             } else {
                 (&u[left..right], &v[left..right])
             };
@@ -278,25 +286,32 @@ impl Yuv444Frame {
                 width: row_width_u32,
                 height: 1,
             };
-            if bgra {
-                let _ = yuvutils_rs::yuv444_to_bgra(
+            let res = if bgra {
+                yuvutils_rs::yuv444_to_bgra(
                     &planar,
                     out,
                     row_stride,
                     yuvutils_rs::YuvRange::Full,
                     yuvutils_rs::YuvStandardMatrix::Bt709,
-                );
+                )
             } else {
-                let _ = yuvutils_rs::yuv444_to_rgba(
+                yuvutils_rs::yuv444_to_rgba(
                     &planar,
                     out,
                     row_stride,
                     yuvutils_rs::YuvRange::Full,
                     yuvutils_rs::YuvStandardMatrix::Bt709,
-                );
+                )
+            };
+            if res.is_err() {
+                out.fill(0);
             }
         }
-        out_buf
+
+        // SAFETY: All `needed` bytes of `out_slice` were initialized in the loop above.
+        unsafe {
+            out_buf.set_len(needed);
+        }
     }
 
     /// Splits the picture into its main and auxiliary views.
@@ -502,6 +517,124 @@ fn v2_view_width(view: &Yuv420Frame) -> usize {
 /// A change below the threshold is quantization noise, so the average is kept.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+fn upsample_2x_row(src: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if dst.len() >= 32 && src.len() >= 16 {
+            // SAFETY: `avx2` target_feature is enabled at compile time (and checked by cfg).
+            unsafe { upsample_2x_row_avx2(src, dst) };
+            return;
+        }
+    }
+    upsample_2x_row_scalar(src, dst);
+}
+
+fn upsample_2x_row_scalar(src: &[u8], dst: &mut [u8]) {
+    let pairs = dst.len() / 2;
+    for i in 0..pairs.min(src.len()) {
+        let val = src[i];
+        dst[2 * i] = val;
+        dst[2 * i + 1] = val;
+    }
+    if dst.len() % 2 == 1 && pairs < src.len() {
+        dst[dst.len() - 1] = src[pairs];
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn upsample_2x_row_avx2(src: &[u8], dst: &mut [u8]) {
+    use core::arch::x86_64::*;
+
+    let pairs = dst.len() / 2;
+    let count = pairs.min(src.len());
+    let mut i = 0;
+    while i + 16 <= count {
+        // SAFETY: `i + 16 <= src.len()` and `2 * i + 32 <= dst.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let lo = _mm_unpacklo_epi8(v, v);
+            let hi = _mm_unpackhi_epi8(v, v);
+            let combined = _mm256_set_m128i(hi, lo);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast::<__m256i>(), combined);
+        }
+        i += 16;
+    }
+    for j in i..count {
+        let val = src[j];
+        dst[2 * j] = val;
+        dst[2 * j + 1] = val;
+    }
+    if dst.len() % 2 == 1 && count < src.len() && dst.len() == 2 * count + 1 {
+        dst[dst.len() - 1] = src[count];
+    }
+}
+
+fn reverse_filter_row(top: &[u8], below: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if dst.len() >= 32 && top.len() >= 32 && below.len() >= 32 {
+            // SAFETY: `avx2` target_feature is enabled at compile time.
+            unsafe { reverse_filter_row_avx2(top, below, dst) };
+            return;
+        }
+    }
+    reverse_filter_row_scalar(top, below, dst, 0);
+}
+
+fn reverse_filter_row_scalar(top: &[u8], below: &[u8], dst: &mut [u8], start: usize) {
+    let max_len = dst.len().min(top.len()).min(below.len());
+    let mut i = start;
+    while i + 1 < max_len {
+        dst[i] = reverse_filter(top[i], top[i + 1], below[i], below[i + 1]);
+        dst[i + 1] = top[i + 1];
+        i += 2;
+    }
+    if i < max_len && i + 1 < top.len() && i + 1 < below.len() {
+        dst[i] = reverse_filter(top[i], top[i + 1], below[i], below[i + 1]);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn reverse_filter_row_avx2(top: &[u8], below: &[u8], dst: &mut [u8]) {
+    use core::arch::x86_64::*;
+
+    let max_len = dst.len().min(top.len()).min(below.len());
+    let mask_lo = _mm256_set1_epi16(0x00FF);
+    let zero = _mm256_setzero_si256();
+    let max_u8 = _mm256_set1_epi16(255);
+    let thresh = _mm256_set1_epi16(i16::from(REVERSE_FILTER_THRESHOLD));
+
+    let mut i = 0;
+    while i + 32 <= max_len {
+        // SAFETY: `i + 32 <= max_len <= top.len(), below.len(), dst.len()`.
+        unsafe {
+            let t = _mm256_loadu_si256(top.as_ptr().add(i).cast::<__m256i>());
+            let b_vec = _mm256_loadu_si256(below.as_ptr().add(i).cast::<__m256i>());
+
+            let a = _mm256_and_si256(t, mask_lo);
+            let r = _mm256_srli_epi16(t, 8);
+            let b = _mm256_and_si256(b_vec, mask_lo);
+            let d = _mm256_srli_epi16(b_vec, 8);
+
+            let four_a = _mm256_slli_epi16(a, 2);
+            let sum_rbd = _mm256_add_epi16(_mm256_add_epi16(r, b), d);
+            let rev = _mm256_sub_epi16(four_a, sum_rbd);
+            let rev_clamped = _mm256_min_epi16(_mm256_max_epi16(rev, zero), max_u8);
+
+            let diff = _mm256_abs_epi16(_mm256_sub_epi16(rev_clamped, a));
+            let keep_avg = _mm256_cmpgt_epi16(thresh, diff);
+            let even_res = _mm256_blendv_epi8(rev_clamped, a, keep_avg);
+
+            let out = _mm256_or_si256(even_res, _mm256_slli_epi16(r, 8));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast::<__m256i>(), out);
+        }
+        i += 32;
+    }
+    reverse_filter_row_scalar(top, below, dst, i);
+}
+
 fn reverse_filter(average: u8, right: u8, below: u8, diagonal: u8) -> u8 {
     let reversed = clamp_channel(4 * i32::from(average) - i32::from(right) - i32::from(below) - i32::from(diagonal));
     if reversed.abs_diff(average) < REVERSE_FILTER_THRESHOLD {
@@ -546,4 +679,65 @@ fn clamp_channel(value: i32) -> u8 {
     // The clamped value is its own low byte.
     let [low, ..] = value.clamp(0, 255).to_le_bytes();
     low
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsample_2x_row_matches_scalar_all_lengths() {
+        for dst_len in 0usize..=96 {
+            let src_len = dst_len.div_ceil(2) + 4;
+            let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let mut dst_simd = vec![0xAAu8; dst_len];
+            let mut dst_scalar = vec![0xAAu8; dst_len];
+            upsample_2x_row(&src, &mut dst_simd);
+            upsample_2x_row_scalar(&src, &mut dst_scalar);
+            assert_eq!(dst_simd, dst_scalar, "mismatch at dst_len={dst_len}");
+        }
+    }
+
+    #[test]
+    fn reverse_filter_row_matches_scalar_all_lengths() {
+        for len in 0..=96 {
+            let plane_len = len + 4;
+            let top: Vec<u8> = (0..plane_len).map(|i| ((i * 73 + 5) & 0xFF) as u8).collect();
+            let below: Vec<u8> = (0..plane_len).map(|i| ((i * 41 + 199) & 0xFF) as u8).collect();
+            let mut dst_simd = vec![0x55u8; len];
+            let mut dst_scalar = vec![0x55u8; len];
+            reverse_filter_row(&top, &below, &mut dst_simd);
+            reverse_filter_row_scalar(&top, &below, &mut dst_scalar, 0);
+            assert_eq!(dst_simd, dst_scalar, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn to_bgra_into_reuses_buffer_and_swaps_rb() {
+        let mut frame = Yuv444Frame::new(72, 20);
+        for (i, y) in frame.y.iter_mut().enumerate() {
+            *y = ((i * 19 + 7) & 0xFF) as u8;
+        }
+        for (i, u) in frame.u.iter_mut().enumerate() {
+            *u = ((i * 31 + 11) & 0xFF) as u8;
+        }
+        for (i, v) in frame.v.iter_mut().enumerate() {
+            *v = ((i * 53 + 29) & 0xFF) as u8;
+        }
+        let rect = ExclusiveRectangle {
+            left: 1,
+            top: 0,
+            right: 71,
+            bottom: 18,
+        };
+        let rgba = frame.to_rgba(&rect);
+        let mut reused = Vec::with_capacity(70 * 18 * 4);
+        let ptr_before = reused.as_ptr();
+        frame.to_bgra_into(&rect, &mut reused);
+        assert_eq!(reused.as_ptr(), ptr_before);
+        assert_eq!(reused.len(), rgba.len());
+        for (bgra_px, rgba_px) in reused.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+            assert_eq!(bgra_px, [rgba_px[2], rgba_px[1], rgba_px[0], 0xFF]);
+        }
+    }
 }
