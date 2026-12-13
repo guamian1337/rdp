@@ -261,10 +261,16 @@ impl Win32ViewportPresenter {
 
         if !self.last_visible {
             self.dirty_while_hidden = true;
-            let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
-            for surface in surfaces {
-                if Self::is_cpu_backed_surface(surface) {
-                    let _ = guard.cpu.update_framebuffer(surface);
+            if self.active_backend == ActiveRenderBackend::D3d11 {
+                if let Some(d3d11) = &mut self.d3d11 {
+                    let _ = d3d11.update_hidden_batch(surfaces);
+                }
+            } else {
+                let mut guard = self.cpu_state.lock().unwrap_or_else(|e| e.into_inner());
+                for surface in surfaces {
+                    if Self::is_cpu_backed_surface(surface) {
+                        let _ = guard.cpu.update_framebuffer(surface);
+                    }
                 }
             }
             return Ok(PresentStats {
@@ -302,54 +308,34 @@ impl Win32ViewportPresenter {
         }
 
         let mut fallback_occurred = false;
-        let mut cpu_start_idx = 0usize;
+        let cpu_start_idx = 0usize;
 
         if self.active_backend == ActiveRenderBackend::D3d11 {
-            let mut total_dirty = 0usize;
-            let mut d3d_ok = true;
-            for (idx, surface) in surfaces.iter().enumerate() {
-                if let Some(d3d11) = &mut self.d3d11 {
-                    match d3d11.present(surface, self.scale_mode) {
-                        Ok(dirty_rect_count) => {
-                            total_dirty += dirty_rect_count;
-                        }
-                        Err(CoreError::DeviceLost(reason)) => {
-                            self.trigger_cpu_fallback(&reason);
-                            fallback_occurred = true;
-                            cpu_start_idx = idx;
-                            d3d_ok = false;
-                            break;
-                        }
-                        Err(CoreError::RenderBackend(reason)) => {
-                            self.trigger_cpu_fallback(&reason);
-                            fallback_occurred = true;
-                            cpu_start_idx = idx;
-                            d3d_ok = false;
-                            break;
-                        }
-                        Err(err) => {
-                            self.dropped_frames += 1;
-                            return Err(err);
-                        }
+            if let Some(d3d11) = &mut self.d3d11 {
+                match d3d11.present_batch(surfaces, self.scale_mode) {
+                    Ok(total_dirty) => {
+                        return Ok(PresentStats {
+                            backend: ActiveRenderBackend::D3d11,
+                            frame_width,
+                            frame_height,
+                            dirty_rect_count: total_dirty,
+                            present_time_us: start.elapsed().as_micros() as u64,
+                            dropped_frames: self.dropped_frames,
+                            fallback_occurred: false,
+                        });
                     }
-                } else {
-                    self.trigger_cpu_fallback("D3D11Presenter missing while D3D11 backend active");
-                    fallback_occurred = true;
-                    cpu_start_idx = idx;
-                    d3d_ok = false;
-                    break;
+                    Err(CoreError::DeviceLost(reason)) | Err(CoreError::RenderBackend(reason)) => {
+                        self.trigger_cpu_fallback(&reason);
+                        fallback_occurred = true;
+                    }
+                    Err(err) => {
+                        self.dropped_frames += 1;
+                        return Err(err);
+                    }
                 }
-            }
-            if d3d_ok {
-                return Ok(PresentStats {
-                    backend: ActiveRenderBackend::D3d11,
-                    frame_width,
-                    frame_height,
-                    dirty_rect_count: total_dirty,
-                    present_time_us: start.elapsed().as_micros() as u64,
-                    dropped_frames: self.dropped_frames,
-                    fallback_occurred: false,
-                });
+            } else {
+                self.trigger_cpu_fallback("D3D11Presenter missing while D3D11 backend active");
+                fallback_occurred = true;
             }
         }
 
@@ -1205,6 +1191,44 @@ mod tests {
             })
             .expect("present hidden 2");
 
+        if presenter.active_backend == ActiveRenderBackend::Cpu {
+            let guard = presenter.cpu_state.lock().unwrap();
+            assert_eq!(&guard.cpu.framebuffer()[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+            assert_eq!(
+                &guard.cpu.framebuffer()[off2..off2 + 4],
+                &[0xAA, 0xBB, 0xCC, 0xFF]
+            );
+        } else {
+            assert!(presenter.dirty_while_hidden);
+        }
+
+        presenter.set_visible(true).expect("show");
+
+        // Also verify CPU backend accumulates dirty rects while hidden.
+        presenter.set_backend(RenderBackend::ForceCpu);
+        presenter.set_visible(false).expect("hide cpu");
+        let mut cpu_buf1 = vec![0u8; 8 * 8 * 4];
+        cpu_buf1[0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        presenter
+            .present(FrameSurface::BgraDirty {
+                width: 8,
+                height: 8,
+                stride: 32,
+                data: cpu_buf1.into(),
+                dirty_rects: vec![DirtyRect::new(0, 0, 1, 1)],
+            })
+            .expect("present hidden cpu 1");
+        let mut cpu_buf2 = vec![0u8; 8 * 8 * 4];
+        cpu_buf2[off2..off2 + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        presenter
+            .present(FrameSurface::BgraDirty {
+                width: 8,
+                height: 8,
+                stride: 32,
+                data: cpu_buf2.into(),
+                dirty_rects: vec![DirtyRect::new(3, 2, 1, 1)],
+            })
+            .expect("present hidden cpu 2");
         {
             let guard = presenter.cpu_state.lock().unwrap();
             assert_eq!(&guard.cpu.framebuffer()[0..4], &[0x10, 0x20, 0x30, 0xFF]);
@@ -1213,8 +1237,7 @@ mod tests {
                 &[0xAA, 0xBB, 0xCC, 0xFF]
             );
         }
-
-        presenter.set_visible(true).expect("show");
+        presenter.set_visible(true).expect("show cpu");
 
         // Exercise hardware cursor updates on attached HWND
         presenter.set_pointer(PointerUpdate::Bitmap {

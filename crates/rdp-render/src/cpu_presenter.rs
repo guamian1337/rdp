@@ -2,7 +2,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use rdp_core::{
     CoreError, CoreResult, DibSlotDesc, DirtyRect, FrameSurface, ScaleMode, SharedDibBuffer,
-    SharedDibState,
+    SharedDibState, push_and_cap_dirty_rects,
 };
 use tracing::warn;
 
@@ -320,6 +320,26 @@ impl CpuPresenter {
         }
     }
 
+    fn wait_writer_and_sync_front(&mut self) -> FallbackWriterGuard {
+        let (lock, cvar) = &*self.shared_dib;
+        if let Ok(mut state) = lock.lock() {
+            while state.writer_active {
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if !state.pending_back_dirty.is_empty() {
+                state.front_idx = state.back_idx();
+                #[cfg(windows)]
+                {
+                    self.front_idx = state.front_idx;
+                }
+                let pending = std::mem::take(&mut state.pending_back_dirty);
+                push_and_cap_dirty_rects(&mut state.prev_front_dirty, &pending, 64);
+            }
+            state.writer_active = true;
+        }
+        FallbackWriterGuard(Arc::clone(&self.shared_dib))
+    }
+
     fn record_front_fallback_dirty(&self, rects: &[DirtyRect]) {
         if rects.is_empty() {
             return;
@@ -329,7 +349,7 @@ impl CpuPresenter {
             && state.slots[0].is_valid()
             && state.slots[1].is_valid()
         {
-            state.prev_front_dirty.extend_from_slice(rects);
+            push_and_cap_dirty_rects(&mut state.prev_front_dirty, rects, 64);
         }
     }
 
@@ -358,6 +378,7 @@ impl CpuPresenter {
                 }
 
                 let resized = self.ensure_framebuffer_size(*width, *height)?;
+                let _writer_guard = self.wait_writer_and_sync_front();
 
                 let rects: Vec<DirtyRect> = if dirty_rects.is_empty() || resized {
                     vec![DirtyRect::full(*width, *height)]
@@ -408,6 +429,7 @@ impl CpuPresenter {
                     self.last_dirty_rects.clear();
                     return Ok(0);
                 }
+                let _writer_guard = self.wait_writer_and_sync_front();
 
                 let row_bytes = (*width as usize) * 4;
                 let mut updated = Vec::with_capacity(patches.len());
@@ -487,6 +509,7 @@ impl CpuPresenter {
                 uv_plane,
             } => {
                 self.ensure_framebuffer_size(*width, *height)?;
+                let _writer_guard = self.wait_writer_and_sync_front();
                 let fb = self.framebuffer_mut();
                 nv12_to_bgra_slice(
                     *width, *height, *y_stride, *uv_stride, y_plane, uv_plane, fb,
@@ -524,7 +547,7 @@ impl CpuPresenter {
                         state.front_idx = state.back_idx();
                         self.front_idx = state.front_idx;
                         let pending = std::mem::take(&mut state.pending_back_dirty);
-                        state.prev_front_dirty.extend_from_slice(&pending);
+                        push_and_cap_dirty_rects(&mut state.prev_front_dirty, &pending, 64);
                         pending
                     } else {
                         Vec::new()
@@ -1110,6 +1133,10 @@ impl CpuPresenter {
             }
         }
         let res = self.blit_rects_to_hdc(hdc, vp_w, vp_h, scale_mode, false);
+        unsafe {
+            let _ = GdiFlush();
+            let _ = ReleaseDC(Some(hwnd), hdc);
+        }
         {
             let (lock, cvar) = &*self.shared_dib;
             if let Ok(mut state) = lock.lock() {
@@ -1117,11 +1144,19 @@ impl CpuPresenter {
                 cvar.notify_all();
             }
         }
-        unsafe {
-            let _ = ReleaseDC(Some(hwnd), hdc);
-            let _ = GdiFlush();
-        }
         res.map(|()| dirty_count)
+    }
+}
+
+struct FallbackWriterGuard(Arc<SharedDibBuffer>);
+
+impl Drop for FallbackWriterGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.writer_active = false;
+            cvar.notify_all();
+        }
     }
 }
 
@@ -1278,5 +1313,44 @@ mod tests {
         presenter.invalidate_shared_dib();
         let (lock, _) = &*shared;
         assert_eq!(lock.lock().unwrap().slots[0].dimensions(), (0, 0));
+    }
+
+    #[test]
+    fn fallback_write_syncs_pending_back_before_modifying_front() {
+        let mut presenter = CpuPresenter::new();
+        let shared = presenter.shared_dib();
+        let init = FrameSurface::BgraDirty {
+            width: 16,
+            height: 8,
+            stride: 16 * 4,
+            data: FrameBytes::from(vec![0x01u8; 16 * 8 * 4]),
+            dirty_rects: vec![DirtyRect::full(16, 8)],
+        };
+        assert_eq!(presenter.update_framebuffer(&init).unwrap(), 1);
+
+        // Writer writes newer frame to back (slot 1) without DibDirty having been processed yet.
+        {
+            let (lock, _) = &*shared;
+            let mut state = lock.lock().unwrap();
+            let back_idx = state.back_idx();
+            let back_slice = unsafe { state.slots[back_idx].as_mut_slice().unwrap() };
+            back_slice[16..20].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+            state.pending_back_dirty.push(DirtyRect::new(4, 0, 1, 1));
+        }
+
+        // Now a fallback BgraPatches arrives for (0,0,1,1): wait_writer_and_sync_front must swap
+        // slot 1 to front first so (4,0,1,1) from the newer back frame is preserved.
+        let patch = FrameSurface::BgraPatches {
+            width: 16,
+            height: 8,
+            patches: vec![BgraPatch {
+                rect: DirtyRect::new(0, 0, 1, 1),
+                stride: 4,
+                data: FrameBytes::from(vec![0x55, 0x66, 0x77, 0xFF]),
+            }],
+        };
+        assert_eq!(presenter.update_framebuffer(&patch).unwrap(), 1);
+        assert_eq!(&presenter.framebuffer()[0..4], &[0x55, 0x66, 0x77, 0xFF]);
+        assert_eq!(&presenter.framebuffer()[16..20], &[0xAA, 0xBB, 0xCC, 0xFF]);
     }
 }

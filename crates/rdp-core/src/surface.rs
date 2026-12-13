@@ -414,6 +414,28 @@ impl SharedDibState {
 /// Shared double-DIB synchronization primitive (`Arc<(Mutex<SharedDibState>, Condvar)>`).
 pub type SharedDibBuffer = (Mutex<SharedDibState>, Condvar);
 
+/// Appends non-empty rectangles from `src` to `dst` and collapses `dst` into a single
+/// bounding box if `dst.len() > cap`, preventing unbounded fragmentation under bursty updates.
+pub fn push_and_cap_dirty_rects(dst: &mut Vec<DirtyRect>, src: &[DirtyRect], cap: usize) {
+    dst.extend(src.iter().copied().filter(|r| !r.is_empty()));
+    if cap > 0 && dst.len() > cap {
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_r = 0u32;
+        let mut max_b = 0u32;
+        for r in dst.iter() {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_r = max_r.max(r.x.saturating_add(r.width));
+            max_b = max_b.max(r.y.saturating_add(r.height));
+        }
+        dst.clear();
+        if min_x < max_r && min_y < max_b {
+            dst.push(DirtyRect::new(min_x, min_y, max_r - min_x, max_b - min_y));
+        }
+    }
+}
+
 /// Subtracts all rectangles in `covered` from each rectangle in `prev`, returning the remaining
 /// non-overlapping uncovered sub-rectangles.
 pub fn subtract_dirty_rects(prev: &[DirtyRect], covered: &[DirtyRect]) -> Vec<DirtyRect> {
@@ -525,5 +547,13 @@ mod tests {
                 assert!(!(overlap_x && overlap_y), "sub-rects must not overlap");
             }
         }
+    }
+
+    #[test]
+    fn push_and_cap_dirty_rects_collapses_into_bounding_box_over_cap() {
+        let mut dst = vec![DirtyRect::new(10, 20, 5, 5), DirtyRect::new(30, 40, 10, 10)];
+        let extra = [DirtyRect::new(50, 60, 20, 15)];
+        push_and_cap_dirty_rects(&mut dst, &extra, 2);
+        assert_eq!(dst, vec![DirtyRect::new(10, 20, 60, 55)]);
     }
 }

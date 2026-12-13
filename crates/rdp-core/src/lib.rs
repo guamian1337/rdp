@@ -26,7 +26,8 @@ pub use session::{
 };
 pub use surface::{
     Avc444LayoutKind, BgraPatch, D3d11TextureHandle, DibSlotDesc, DirtyRect, FrameBytes,
-    FrameSurface, FrameSurfaceKind, SharedDibBuffer, SharedDibState, subtract_dirty_rects,
+    FrameSurface, FrameSurfaceKind, SharedDibBuffer, SharedDibState, push_and_cap_dirty_rects,
+    subtract_dirty_rects,
 };
 
 #[cfg(test)]

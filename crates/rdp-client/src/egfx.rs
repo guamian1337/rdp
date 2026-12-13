@@ -13,7 +13,7 @@ use ironrdp_egfx::pdu::{
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use rdp_core::{
     Avc444LayoutKind, BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes,
-    FrameSurface, RdpEvent, SharedDibBuffer, subtract_dirty_rects,
+    FrameSurface, RdpEvent, SharedDibBuffer, push_and_cap_dirty_rects, subtract_dirty_rects,
 };
 use tracing::{debug, info, warn};
 
@@ -563,8 +563,20 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
 
         {
             if let Ok(mut state) = lock.lock() {
-                if write_ok && state.generation == generation {
-                    state.pending_back_dirty.extend_from_slice(&curr_dirty_rects);
+                if state.generation == generation {
+                    if write_ok {
+                        push_and_cap_dirty_rects(
+                            &mut state.pending_back_dirty,
+                            &curr_dirty_rects,
+                            64,
+                        );
+                    } else {
+                        push_and_cap_dirty_rects(
+                            &mut state.prev_front_dirty,
+                            &taken_prev_dirty,
+                            64,
+                        );
+                    }
                 }
                 state.writer_active = false;
                 cvar.notify_all();
@@ -868,5 +880,64 @@ mod tests {
 
         let full_handler = ClientEgfxHandler::with_options(state, None, false);
         assert!(full_handler.capabilities().len() > 2);
+    }
+
+    #[test]
+    fn direct_write_failure_restores_prev_front_dirty() {
+        use rdp_core::{DibSlotDesc, SharedDibState};
+        use std::sync::{Condvar, Mutex};
+
+        let mut slot0_buf = vec![0u8; 16 * 16 * 4];
+        let mut slot1_buf = vec![0u8; 16 * 16 * 4];
+        let shared = Arc::new((
+            Mutex::new(SharedDibState {
+                slots: [
+                    DibSlotDesc {
+                        ptr: slot0_buf.as_mut_ptr() as usize,
+                        byte_len: slot0_buf.len(),
+                        width: 16,
+                        height: 16,
+                        stride: 16 * 4,
+                    },
+                    DibSlotDesc {
+                        ptr: slot1_buf.as_mut_ptr() as usize,
+                        byte_len: slot1_buf.len(),
+                        width: 16,
+                        height: 16,
+                        stride: 16 * 4,
+                    },
+                ],
+                prev_front_dirty: vec![DirtyRect::new(2, 2, 4, 4)],
+                ..Default::default()
+            }),
+            Condvar::new(),
+        ));
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut handler = ClientEgfxHandler::with_options_and_dib(
+            EgfxState::new(),
+            Some(tx),
+            false,
+            Some(Arc::clone(&shared)),
+        );
+        // Frame smaller than rect (8x8 vs 16x16 rect at (8,8..16,16)) -> to_bgra_into_strided returns false.
+        let small_frame = Yuv444Frame::new(8, 8);
+        let ok = handler.write_bgra_patches_direct(
+            0,
+            16,
+            16,
+            &small_frame,
+            &[ExclusiveRectangle {
+                left: 8,
+                top: 8,
+                right: 16,
+                bottom: 16,
+            }],
+        );
+        assert!(!ok);
+        let (lock, _) = &*shared;
+        let state = lock.lock().unwrap();
+        assert!(!state.writer_active);
+        assert_eq!(state.prev_front_dirty, vec![DirtyRect::new(2, 2, 4, 4)]);
     }
 }

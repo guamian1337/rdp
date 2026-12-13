@@ -97,12 +97,12 @@ FfmpegH264Ctx* ffmpeg_h264_create(int prefer_hw_d3d11, void* d3d11_device) {
     }
 
     /* Low-latency slice threading: 1 packet in -> 1 frame out immediately.
-     * In pure CPU mode (prefer_hw_d3d11 == 0), RDP H.264 uses single-slice frames so
-     * multi-thread slice decoding adds synchronization overhead with no speedup. */
+     * RDP H.264 uses single-slice frames and D3D11VA hardware decoding uses hwaccel->decode_slice
+     * without FF_THREAD_SLICE workers, so thread_count = 1 avoids idle slice-thread overhead. */
     ctx->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
     ctx->codec_ctx->thread_type = FF_THREAD_SLICE;
-    ctx->codec_ctx->thread_count = prefer_hw_d3d11 ? 4 : 1;
+    ctx->codec_ctx->thread_count = 1;
 
     if (prefer_hw_d3d11 && d3d11_device != NULL) {
         AVBufferRef* hw_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
