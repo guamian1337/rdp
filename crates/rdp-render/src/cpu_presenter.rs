@@ -404,10 +404,10 @@ impl CpuPresenter {
                 Ok(1)
             }
 
-            FrameSurface::D3d11Texture { .. } => {
-                warn!("Received FrameSurface::D3d11Texture while CPU presenter is active");
+            FrameSurface::D3d11Texture { .. } | FrameSurface::D3d11Avc444 { .. } => {
+                warn!("Received D3D11 GPU surface while CPU presenter is active");
                 Err(CoreError::Unsupported(
-                    "D3d11Texture cannot be presented on CPU GDI backend".to_string(),
+                    "D3D11 GPU surface cannot be presented on CPU GDI backend".to_string(),
                 ))
             }
         }

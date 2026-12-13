@@ -313,6 +313,82 @@ impl Yuv420Frame {
         rgba
     }
 
+    /// Converts `region` of the picture directly to tightly packed BGRA into `out_buf`
+    /// (reusing its capacity without zero-initializing it first).
+    pub fn region_to_bgra_into(&self, region: &ExclusiveRectangle, out_buf: &mut Vec<u8>) {
+        let right = usize::from(region.right.min(self.width));
+        let bottom = usize::from(region.bottom.min(self.height));
+        let (left, top) = (usize::from(region.left), usize::from(region.top));
+        if !(left < right && top < bottom) {
+            out_buf.clear();
+            return;
+        }
+        let width = right - left;
+        let height = bottom - top;
+        let needed = width * height * 4;
+        out_buf.clear();
+        out_buf.reserve(needed);
+
+        if left % 2 == 0 && top % 2 == 0 {
+            if let (Ok(w_u32), Ok(h_u32), Ok(y_stride), Ok(c_stride)) = (
+                u32::try_from(width),
+                u32::try_from(height),
+                u32::try_from(self.luma_stride),
+                u32::try_from(self.chroma_stride),
+            ) {
+                let y_start = top * self.luma_stride + left;
+                let c_start = (top / 2) * self.chroma_stride + (left / 2);
+                if let (Some(y_plane), Some(u_plane), Some(v_plane)) = (
+                    self.y.get(y_start..),
+                    self.u.get(c_start..),
+                    self.v.get(c_start..),
+                ) {
+                    let bgra_stride = w_u32.saturating_mul(4);
+                    let planar = yuvutils_rs::YuvPlanarImage {
+                        y_plane,
+                        y_stride,
+                        u_plane,
+                        u_stride: c_stride,
+                        v_plane,
+                        v_stride: c_stride,
+                        width: w_u32,
+                        height: h_u32,
+                    };
+                    // SAFETY: `spare_capacity_mut()[..needed]` is valid for writes of `needed` bytes
+                    // and `yuv420_to_bgra` writes every pixel before `set_len(needed)`.
+                    let out_slice = unsafe {
+                        let spare = out_buf.spare_capacity_mut();
+                        core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), needed)
+                    };
+                    if yuvutils_rs::yuv420_to_bgra(
+                        &planar,
+                        out_slice,
+                        bgra_stride,
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                    .is_ok()
+                    {
+                        // SAFETY: All `needed` bytes were initialized by `yuv420_to_bgra`.
+                        unsafe {
+                            out_buf.set_len(needed);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        for row in top..bottom {
+            let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
+                break;
+            };
+            for col in left..right {
+                let px = crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]);
+                out_buf.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+            }
+        }
+    }
+
     /// The bytes the planes hold.
     pub fn allocated_bytes(&self) -> usize {
         self.y.len() + self.u.len() + self.v.len()
@@ -444,6 +520,18 @@ pub struct GpuTextureFrame {
     pub subresource_index: u32,
     pub texture_ptr: usize,
     pub release_guard: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+/// Zero-copy GPU AVC444 / AVC444v2 frame update containing decoded main and/or auxiliary
+/// D3D11VA textures and their dirty rectangles.
+#[derive(Clone)]
+pub struct GpuAvc444Update {
+    pub surface_id: u16,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub layout: crate::avc444::Avc444Layout,
+    pub main: Option<(GpuTextureFrame, Vec<ExclusiveRectangle>)>,
+    pub aux: Option<(GpuTextureFrame, Vec<ExclusiveRectangle>)>,
 }
 
 #[derive(Debug)]
@@ -806,3 +894,40 @@ mod openh264_impl {
 
 #[cfg(feature = "openh264")]
 pub use openh264_impl::OpenH264Decoder;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_to_bgra_into_matches_region_to_rgba_swapped() {
+        let mut y = vec![0u8; 64 * 32];
+        let mut u = vec![0u8; 32 * 16];
+        let mut v = vec![0u8; 32 * 16];
+        for (i, b) in y.iter_mut().enumerate() {
+            *b = ((i * 17 + 9) & 0xFF) as u8;
+        }
+        for (i, b) in u.iter_mut().enumerate() {
+            *b = ((i * 29 + 3) & 0xFF) as u8;
+        }
+        for (i, b) in v.iter_mut().enumerate() {
+            *b = ((i * 43 + 21) & 0xFF) as u8;
+        }
+        let frame = Yuv420Frame::new(64, 32, y, 64, u, v, 32).unwrap();
+        let rect = ExclusiveRectangle {
+            left: 2,
+            top: 4,
+            right: 60,
+            bottom: 30,
+        };
+        let rgba = frame.region_to_rgba(&rect);
+        let mut bgra = Vec::with_capacity(rgba.len());
+        let ptr_before = bgra.as_ptr();
+        frame.region_to_bgra_into(&rect, &mut bgra);
+        assert_eq!(bgra.as_ptr(), ptr_before);
+        assert_eq!(bgra.len(), rgba.len());
+        for (b, r) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+            assert_eq!(b, [r[2], r[1], r[0], 0xFF]);
+        }
+    }
+}

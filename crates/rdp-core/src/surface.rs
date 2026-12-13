@@ -243,6 +243,13 @@ impl fmt::Debug for D3d11TextureHandle {
     }
 }
 
+/// AVC444 auxiliary chroma packing layout ([MS-RDPEGFX] 3.3.8.3.2 / 3.3.8.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Avc444LayoutKind {
+    V1,
+    V2,
+}
+
 /// Discriminant for [`FrameSurface`] without carrying frame payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FrameSurfaceKind {
@@ -298,6 +305,16 @@ pub enum FrameSurface {
         subresource_index: u32,
         texture: D3d11TextureHandle,
     },
+
+    /// Zero-copy GPU AVC444 / AVC444v2 frame update carrying main and/or auxiliary
+    /// D3D11VA NV12 textures and their dirty rectangles for direct GPU shader composition.
+    D3d11Avc444 {
+        width: u32,
+        height: u32,
+        layout: Avc444LayoutKind,
+        main: Option<(D3d11TextureHandle, u32, u32, u32, Vec<DirtyRect>)>,
+        aux: Option<(D3d11TextureHandle, u32, u32, u32, Vec<DirtyRect>)>,
+    },
 }
 
 impl FrameSurface {
@@ -307,7 +324,8 @@ impl FrameSurface {
             Self::BgraDirty { width, height, .. }
             | Self::BgraPatches { width, height, .. }
             | Self::Nv12 { width, height, .. }
-            | Self::D3d11Texture { width, height, .. } => (*width, *height),
+            | Self::D3d11Texture { width, height, .. }
+            | Self::D3d11Avc444 { width, height, .. } => (*width, *height),
         }
     }
 
@@ -316,7 +334,7 @@ impl FrameSurface {
         match self {
             Self::BgraDirty { .. } | Self::BgraPatches { .. } => FrameSurfaceKind::BgraDirty,
             Self::Nv12 { .. } => FrameSurfaceKind::Nv12,
-            Self::D3d11Texture { .. } => FrameSurfaceKind::D3d11Texture,
+            Self::D3d11Texture { .. } | Self::D3d11Avc444 { .. } => FrameSurfaceKind::D3d11Texture,
         }
     }
 }

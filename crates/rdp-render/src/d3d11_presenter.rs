@@ -3,7 +3,7 @@ mod win_impl {
     use std::collections::HashMap;
     use std::ffi::c_void;
 
-    use rdp_core::{CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode};
+    use rdp_core::{Avc444LayoutKind, CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode};
     use tracing::{debug, warn};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -12,16 +12,22 @@ mod win_impl {
         D3D_SRV_DIMENSION_TEXTURE2DARRAY, ID3DBlob,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
-        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
-        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-        ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BLEND_DESC, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_BLUE,
+        D3D11_COLOR_WRITE_ENABLE_GREEN, D3D11_COLOR_WRITE_ENABLE_RED, D3D11_COMPARISON_NEVER,
+        D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+        D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState,
+        ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+        ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
@@ -89,6 +95,149 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
     float2 uv = tex_uv_arr.Sample(samp, float3(inp.uv, 0.0));
     return float4(yuv_bt709_to_rgb(y, uv), 1.0);
 }
+
+cbuffer Avc444Params : register(b0) {
+    uint avc_out_w;
+    uint avc_out_h;
+    uint avc_half_w;
+    uint avc_quarter_w;
+};
+
+float4 ps_avc444_main(VSOut inp) : SV_Target {
+    int2 p = int2(inp.pos.xy);
+    float y = tex_y.Load(int3(p, 0));
+    float2 uv = tex_uv.Load(int3(p >> 1, 0));
+    return float4(y, uv.x, uv.y, 1.0);
+}
+
+float4 ps_avc444_main_array(VSOut inp) : SV_Target {
+    int2 p = int2(inp.pos.xy);
+    float y = tex_y_arr.Load(int4(p, 0, 0));
+    float2 uv = tex_uv_arr.Load(int4(p >> 1, 0, 0));
+    return float4(y, uv.x, uv.y, 1.0);
+}
+
+float4 ps_avc444_aux_v1(VSOut inp) : SV_Target {
+    uint x = (uint)inp.pos.x;
+    uint y = (uint)inp.pos.y;
+    if ((x & 1u) == 0u && (y & 1u) == 0u) {
+        discard;
+    }
+    float u;
+    float v;
+    if ((y & 1u) == 1u) {
+        uint u_row = (y & ~15u) + ((y & 15u) >> 1);
+        u = tex_y.Load(int3((int)x, (int)u_row, 0));
+        v = tex_y.Load(int3((int)x, (int)(u_row + 8u), 0));
+    } else {
+        float2 uv = tex_uv.Load(int3((int)(x >> 1), (int)(y >> 1), 0));
+        u = uv.x;
+        v = uv.y;
+    }
+    return float4(0.0, u, v, 1.0);
+}
+
+float4 ps_avc444_aux_v1_array(VSOut inp) : SV_Target {
+    uint x = (uint)inp.pos.x;
+    uint y = (uint)inp.pos.y;
+    if ((x & 1u) == 0u && (y & 1u) == 0u) {
+        discard;
+    }
+    float u;
+    float v;
+    if ((y & 1u) == 1u) {
+        uint u_row = (y & ~15u) + ((y & 15u) >> 1);
+        u = tex_y_arr.Load(int4((int)x, (int)u_row, 0, 0));
+        v = tex_y_arr.Load(int4((int)x, (int)(u_row + 8u), 0, 0));
+    } else {
+        float2 uv = tex_uv_arr.Load(int4((int)(x >> 1), (int)(y >> 1), 0, 0));
+        u = uv.x;
+        v = uv.y;
+    }
+    return float4(0.0, u, v, 1.0);
+}
+
+float4 ps_avc444_aux_v2(VSOut inp) : SV_Target {
+    uint x = (uint)inp.pos.x;
+    uint y = (uint)inp.pos.y;
+    if ((x & 1u) == 0u && (y & 1u) == 0u) {
+        discard;
+    }
+    float u;
+    float v;
+    if ((x & 1u) == 1u) {
+        u = tex_y.Load(int3((int)(x >> 1), (int)y, 0));
+        v = tex_y.Load(int3((int)(avc_half_w + (x >> 1)), (int)y, 0));
+    } else {
+        float2 uv_first = tex_uv.Load(int3((int)(x >> 2), (int)(y >> 1), 0));
+        float2 uv_second = tex_uv.Load(int3((int)(avc_quarter_w + (x >> 2)), (int)(y >> 1), 0));
+        if ((x & 3u) == 0u) {
+            u = uv_first.x;
+            v = uv_second.x;
+        } else {
+            u = uv_first.y;
+            v = uv_second.y;
+        }
+    }
+    return float4(0.0, u, v, 1.0);
+}
+
+float4 ps_avc444_aux_v2_array(VSOut inp) : SV_Target {
+    uint x = (uint)inp.pos.x;
+    uint y = (uint)inp.pos.y;
+    if ((x & 1u) == 0u && (y & 1u) == 0u) {
+        discard;
+    }
+    float u;
+    float v;
+    if ((x & 1u) == 1u) {
+        u = tex_y_arr.Load(int4((int)(x >> 1), (int)y, 0, 0));
+        v = tex_y_arr.Load(int4((int)(avc_half_w + (x >> 1)), (int)y, 0, 0));
+    } else {
+        float2 uv_first = tex_uv_arr.Load(int4((int)(x >> 2), (int)(y >> 1), 0, 0));
+        float2 uv_second = tex_uv_arr.Load(int4((int)(avc_quarter_w + (x >> 2)), (int)(y >> 1), 0, 0));
+        if ((x & 3u) == 0u) {
+            u = uv_first.x;
+            v = uv_second.x;
+        } else {
+            u = uv_first.y;
+            v = uv_second.y;
+        }
+    }
+    return float4(0.0, u, v, 1.0);
+}
+
+float3 yuv_bt709_full_to_rgb(float y, float2 uv) {
+    float u = uv.x - (128.0 / 255.0);
+    float v = uv.y - (128.0 / 255.0);
+    float r = y + 1.5748 * v;
+    float g = y - 0.187324 * u - 0.468124 * v;
+    float b = y + 1.8556 * u;
+    return saturate(float3(r, g, b));
+}
+
+float4 ps_avc444_display(VSOut inp) : SV_Target {
+    int2 p = clamp(
+        int2(floor(inp.uv * float2((float)avc_out_w, (float)avc_out_h))),
+        int2(0, 0),
+        int2((int)avc_out_w - 1, (int)avc_out_h - 1)
+    );
+    float4 c00 = tex_bgra.Load(int3(p, 0));
+    float2 uv = c00.gb;
+    if (((p.x & 1) == 0) && ((p.y & 1) == 0)) {
+        float4 c10 = tex_bgra.Load(int3(p + int2(1, 0), 0));
+        float4 c01 = tex_bgra.Load(int3(p + int2(0, 1), 0));
+        float4 c11 = tex_bgra.Load(int3(p + int2(1, 1), 0));
+        float2 av = round(c00.gb * 255.0);
+        float2 ri = round(c10.gb * 255.0);
+        float2 be = round(c01.gb * 255.0);
+        float2 di = round(c11.gb * 255.0);
+        float2 rev = clamp(4.0 * av - ri - be - di, 0.0, 255.0);
+        float2 filtered = (abs(rev - av) < 30.0) ? av : rev;
+        uv = filtered / 255.0;
+    }
+    return float4(yuv_bt709_full_to_rgb(c00.r, uv), 1.0);
+}
 "#;
 
     fn compile_shader(entry: PCSTR, target: PCSTR) -> CoreResult<Vec<u8>> {
@@ -152,12 +301,32 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
         uv_srv: ID3D11ShaderResourceView,
     }
 
+    struct Avc444Target {
+        width: u32,
+        height: u32,
+        tex_w: u32,
+        tex_h: u32,
+        tex: ID3D11Texture2D,
+        rtv: ID3D11RenderTargetView,
+        srv: ID3D11ShaderResourceView,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Avc444Params {
+        avc_out_w: u32,
+        avc_out_h: u32,
+        avc_half_w: u32,
+        avc_quarter_w: u32,
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LastPresentedSource {
         BgraUpload,
         Nv12Upload,
         GpuNv12Copy(u32, u32),
         GpuBgraCopy(u32, u32),
+        GpuAvc444(u32, u32),
     }
 
     pub struct D3d11Presenter {
@@ -174,14 +343,27 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
         ps_bgra_array: ID3D11PixelShader,
         ps_nv12: ID3D11PixelShader,
         ps_nv12_array: ID3D11PixelShader,
+        ps_avc444_main: ID3D11PixelShader,
+        ps_avc444_main_array: ID3D11PixelShader,
+        ps_avc444_aux_v1: ID3D11PixelShader,
+        ps_avc444_aux_v1_array: ID3D11PixelShader,
+        ps_avc444_aux_v2: ID3D11PixelShader,
+        ps_avc444_aux_v2_array: ID3D11PixelShader,
+        ps_avc444_display: ID3D11PixelShader,
         sampler_linear: ID3D11SamplerState,
         sampler_point: ID3D11SamplerState,
+        rasterizer_scissor: ID3D11RasterizerState,
+        blend_rgb: ID3D11BlendState,
+        blend_gb: ID3D11BlendState,
+        cb_avc444: ID3D11Buffer,
 
         bgra_upload: Option<TexWithSrv>,
         nv12_y_upload: Option<TexWithSrv>,
         nv12_uv_upload: Option<TexWithSrv>,
         gpu_nv12_copy: Option<Nv12CopyTarget>,
+        gpu_nv12_copy_aux: Option<Nv12CopyTarget>,
         gpu_bgra_copy: Option<TexWithSrv>,
+        avc444_target: Option<Avc444Target>,
         nv12_srv_cache_tex: usize,
         nv12_srv_cache: HashMap<u32, (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
         last_source: Option<LastPresentedSource>,
@@ -230,12 +412,28 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             let ps_bgra_arr_bytes = compile_shader(s!("ps_bgra_array"), s!("ps_4_0"))?;
             let ps_nv12_bytes = compile_shader(s!("ps_nv12"), s!("ps_4_0"))?;
             let ps_nv12_arr_bytes = compile_shader(s!("ps_nv12_array"), s!("ps_4_0"))?;
+            let ps_avc444_main_bytes = compile_shader(s!("ps_avc444_main"), s!("ps_4_0"))?;
+            let ps_avc444_main_arr_bytes = compile_shader(s!("ps_avc444_main_array"), s!("ps_4_0"))?;
+            let ps_avc444_aux_v1_bytes = compile_shader(s!("ps_avc444_aux_v1"), s!("ps_4_0"))?;
+            let ps_avc444_aux_v1_arr_bytes =
+                compile_shader(s!("ps_avc444_aux_v1_array"), s!("ps_4_0"))?;
+            let ps_avc444_aux_v2_bytes = compile_shader(s!("ps_avc444_aux_v2"), s!("ps_4_0"))?;
+            let ps_avc444_aux_v2_arr_bytes =
+                compile_shader(s!("ps_avc444_aux_v2_array"), s!("ps_4_0"))?;
+            let ps_avc444_display_bytes = compile_shader(s!("ps_avc444_display"), s!("ps_4_0"))?;
 
             let mut vs = None;
             let mut ps_bgra = None;
             let mut ps_bgra_array = None;
             let mut ps_nv12 = None;
             let mut ps_nv12_array = None;
+            let mut ps_avc444_main = None;
+            let mut ps_avc444_main_array = None;
+            let mut ps_avc444_aux_v1 = None;
+            let mut ps_avc444_aux_v1_array = None;
+            let mut ps_avc444_aux_v2 = None;
+            let mut ps_avc444_aux_v2_array = None;
+            let mut ps_avc444_display = None;
 
             unsafe {
                 device
@@ -253,10 +451,43 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                 device
                     .CreatePixelShader(&ps_nv12_arr_bytes, None, Some(&mut ps_nv12_array))
                     .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(nv12_arr): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_main_bytes, None, Some(&mut ps_avc444_main))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_main): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_main_arr_bytes, None, Some(&mut ps_avc444_main_array))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_main_arr): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_aux_v1_bytes, None, Some(&mut ps_avc444_aux_v1))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_v1): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_aux_v1_arr_bytes, None, Some(&mut ps_avc444_aux_v1_array))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_v1_arr): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_aux_v2_bytes, None, Some(&mut ps_avc444_aux_v2))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_v2): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_aux_v2_arr_bytes, None, Some(&mut ps_avc444_aux_v2_array))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_v2_arr): {e}")))?;
+                device
+                    .CreatePixelShader(&ps_avc444_display_bytes, None, Some(&mut ps_avc444_display))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreatePixelShader(avc444_disp): {e}")))?;
             }
 
             let sampler_linear = Self::create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
             let sampler_point = Self::create_sampler(&device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
+            let rasterizer_scissor = Self::create_scissor_rasterizer(&device)?;
+            let blend_rgb = Self::create_write_mask_blend(
+                &device,
+                (D3D11_COLOR_WRITE_ENABLE_RED.0
+                    | D3D11_COLOR_WRITE_ENABLE_GREEN.0
+                    | D3D11_COLOR_WRITE_ENABLE_BLUE.0) as u8,
+            )?;
+            let blend_gb = Self::create_write_mask_blend(
+                &device,
+                (D3D11_COLOR_WRITE_ENABLE_GREEN.0 | D3D11_COLOR_WRITE_ENABLE_BLUE.0) as u8,
+            )?;
+            let cb_avc444 = Self::create_avc444_cb(&device)?;
 
             let mut presenter = Self {
                 device,
@@ -271,13 +502,26 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                 ps_bgra_array: ps_bgra_array.unwrap(),
                 ps_nv12: ps_nv12.unwrap(),
                 ps_nv12_array: ps_nv12_array.unwrap(),
+                ps_avc444_main: ps_avc444_main.unwrap(),
+                ps_avc444_main_array: ps_avc444_main_array.unwrap(),
+                ps_avc444_aux_v1: ps_avc444_aux_v1.unwrap(),
+                ps_avc444_aux_v1_array: ps_avc444_aux_v1_array.unwrap(),
+                ps_avc444_aux_v2: ps_avc444_aux_v2.unwrap(),
+                ps_avc444_aux_v2_array: ps_avc444_aux_v2_array.unwrap(),
+                ps_avc444_display: ps_avc444_display.unwrap(),
                 sampler_linear,
                 sampler_point,
+                rasterizer_scissor,
+                blend_rgb,
+                blend_gb,
+                cb_avc444,
                 bgra_upload: None,
                 nv12_y_upload: None,
                 nv12_uv_upload: None,
                 gpu_nv12_copy: None,
+                gpu_nv12_copy_aux: None,
                 gpu_bgra_copy: None,
+                avc444_target: None,
                 nv12_srv_cache_tex: 0,
                 nv12_srv_cache: HashMap::new(),
                 last_source: None,
@@ -742,6 +986,35 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                         );
                     }
                 }
+                Some(LastPresentedSource::GpuAvc444(w, h)) => {
+                    if let Some(target) = &self.avc444_target {
+                        let params = Avc444Params {
+                            avc_out_w: w,
+                            avc_out_h: h,
+                            avc_half_w: 0,
+                            avc_quarter_w: 0,
+                        };
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &self.cb_avc444,
+                                0,
+                                None,
+                                &params as *const Avc444Params as *const c_void,
+                                0,
+                                0,
+                            );
+                            self.context
+                                .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
+                        }
+                        return self.draw_and_present(
+                            w,
+                            h,
+                            scale_mode,
+                            &self.ps_avc444_display,
+                            &[Some(target.srv.clone())],
+                        );
+                    }
+                }
                 None => {}
             }
             Ok(())
@@ -1182,6 +1455,243 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
 
                     Ok(1)
                 }
+
+                FrameSurface::D3d11Avc444 {
+                    width,
+                    height,
+                    layout,
+                    main,
+                    aux,
+                } => {
+                    if *width == 0 || *height == 0 {
+                        return Err(CoreError::InvalidArgument(
+                            "D3d11Avc444 dimensions must be non-zero".to_string(),
+                        ));
+                    }
+                    let target = Self::ensure_avc444_target(
+                        &self.device,
+                        &mut self.avc444_target,
+                        *width,
+                        *height,
+                    )?;
+                    let target_rtv = target.rtv.clone();
+                    let target_srv = target.srv.clone();
+                    let tex_w = target.tex_w;
+                    let tex_h = target.tex_h;
+                    let viewport = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: tex_w as f32,
+                        Height: tex_h as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+
+                    if let Some((handle, subresource_index, _, _, rects)) = main {
+                        let raw_ptr = handle.as_ptr() as *mut ID3D11Texture2D;
+                        let borrowed: &ID3D11Texture2D = unsafe {
+                            std::mem::transmute::<
+                                &*mut ID3D11Texture2D,
+                                &ID3D11Texture2D,
+                            >(&raw_ptr)
+                        };
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { borrowed.GetDesc(&mut desc) };
+                        let has_srv_bind =
+                            (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
+                        let (y_srv, uv_srv, is_array) = if has_srv_bind {
+                            let (y, uv) = Self::create_nv12_srvs(
+                                &self.device,
+                                borrowed,
+                                desc.ArraySize,
+                                *subresource_index,
+                            )?;
+                            (y, uv, desc.ArraySize > 1)
+                        } else {
+                            let copy_target = Self::ensure_nv12_copy_target(
+                                &self.device,
+                                &mut self.gpu_nv12_copy,
+                                desc.Width,
+                                desc.Height,
+                            )?;
+                            unsafe {
+                                self.context.CopySubresourceRegion(
+                                    &copy_target.tex,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    borrowed,
+                                    *subresource_index,
+                                    None,
+                                );
+                            }
+                            (copy_target.y_srv.clone(), copy_target.uv_srv.clone(), false)
+                        };
+
+                        let ps = if is_array {
+                            &self.ps_avc444_main_array
+                        } else {
+                            &self.ps_avc444_main
+                        };
+                        let scissors = build_chroma_scissors(rects, *width, *height, tex_w, tex_h);
+                        unsafe {
+                            self.context
+                                .OMSetRenderTargets(Some(&[Some(target_rtv.clone())]), None);
+                            self.context
+                                .OMSetBlendState(&self.blend_rgb, None, 0xFFFF_FFFF);
+                            self.context.RSSetState(&self.rasterizer_scissor);
+                            self.context.RSSetViewports(Some(&[viewport]));
+                            self.context
+                                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            self.context.IASetInputLayout(None);
+                            self.context.VSSetShader(&self.vs, None);
+                            self.context.PSSetShader(ps, None);
+                            self.context
+                                .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
+                            for sc in &scissors {
+                                self.context.RSSetScissorRects(Some(&[*sc]));
+                                self.context.Draw(3, 0);
+                            }
+                            let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                            self.context.PSSetShaderResources(0, Some(&nulls));
+                        }
+                    }
+
+                    if let Some((handle, subresource_index, aux_w, _, rects)) = aux {
+                        let raw_ptr = handle.as_ptr() as *mut ID3D11Texture2D;
+                        let borrowed: &ID3D11Texture2D = unsafe {
+                            std::mem::transmute::<
+                                &*mut ID3D11Texture2D,
+                                &ID3D11Texture2D,
+                            >(&raw_ptr)
+                        };
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { borrowed.GetDesc(&mut desc) };
+                        let has_srv_bind =
+                            (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
+                        let (y_srv, uv_srv, is_array) = if has_srv_bind {
+                            let (y, uv) = Self::create_nv12_srvs(
+                                &self.device,
+                                borrowed,
+                                desc.ArraySize,
+                                *subresource_index,
+                            )?;
+                            (y, uv, desc.ArraySize > 1)
+                        } else {
+                            let copy_target = Self::ensure_nv12_copy_target(
+                                &self.device,
+                                &mut self.gpu_nv12_copy_aux,
+                                desc.Width,
+                                desc.Height,
+                            )?;
+                            unsafe {
+                                self.context.CopySubresourceRegion(
+                                    &copy_target.tex,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    borrowed,
+                                    *subresource_index,
+                                    None,
+                                );
+                            }
+                            (copy_target.y_srv.clone(), copy_target.uv_srv.clone(), false)
+                        };
+
+                        let eff_aux_w = if *aux_w > 0 { *aux_w } else { desc.Width };
+                        let half_w = ((eff_aux_w + 15) & !15) >> 1;
+                        let quarter_w = half_w >> 1;
+                        let params = Avc444Params {
+                            avc_out_w: *width,
+                            avc_out_h: *height,
+                            avc_half_w: half_w,
+                            avc_quarter_w: quarter_w,
+                        };
+                        let ps = match (layout, is_array) {
+                            (Avc444LayoutKind::V1, false) => &self.ps_avc444_aux_v1,
+                            (Avc444LayoutKind::V1, true) => &self.ps_avc444_aux_v1_array,
+                            (Avc444LayoutKind::V2, false) => &self.ps_avc444_aux_v2,
+                            (Avc444LayoutKind::V2, true) => &self.ps_avc444_aux_v2_array,
+                        };
+                        let scissors = build_chroma_scissors(rects, *width, *height, tex_w, tex_h);
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &self.cb_avc444,
+                                0,
+                                None,
+                                &params as *const Avc444Params as *const c_void,
+                                0,
+                                0,
+                            );
+                            self.context
+                                .OMSetRenderTargets(Some(&[Some(target_rtv)]), None);
+                            self.context
+                                .OMSetBlendState(&self.blend_gb, None, 0xFFFF_FFFF);
+                            self.context.RSSetState(&self.rasterizer_scissor);
+                            self.context.RSSetViewports(Some(&[viewport]));
+                            self.context
+                                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            self.context.IASetInputLayout(None);
+                            self.context.VSSetShader(&self.vs, None);
+                            self.context.PSSetShader(ps, None);
+                            self.context
+                                .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
+                            self.context
+                                .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
+                            for sc in &scissors {
+                                self.context.RSSetScissorRects(Some(&[*sc]));
+                                self.context.Draw(3, 0);
+                            }
+                            let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                            self.context.PSSetShaderResources(0, Some(&nulls));
+                        }
+                    }
+
+                    unsafe {
+                        self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+                        self.context.RSSetState(None);
+                    }
+
+                    let disp_params = Avc444Params {
+                        avc_out_w: *width,
+                        avc_out_h: *height,
+                        avc_half_w: 0,
+                        avc_quarter_w: 0,
+                    };
+                    unsafe {
+                        self.context.UpdateSubresource(
+                            &self.cb_avc444,
+                            0,
+                            None,
+                            &disp_params as *const Avc444Params as *const c_void,
+                            0,
+                            0,
+                        );
+                        self.context
+                            .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
+                    }
+
+                    let mut all_dirty: Vec<DirtyRect> = Vec::new();
+                    if let Some((_, _, _, _, rects)) = main {
+                        all_dirty.extend_from_slice(rects);
+                    }
+                    if let Some((_, _, _, _, rects)) = aux {
+                        all_dirty.extend_from_slice(rects);
+                    }
+
+                    self.last_source = Some(LastPresentedSource::GpuAvc444(*width, *height));
+                    self.draw_and_present_with_dirty(
+                        *width,
+                        *height,
+                        scale_mode,
+                        &self.ps_avc444_display,
+                        &[Some(target_srv)],
+                        Some(&all_dirty),
+                    )?;
+                    Ok(all_dirty.len().max(1))
+                }
             }
         }
     }
@@ -1285,6 +1795,186 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             assert!(mapped_scaled[0].left <= 5 && mapped_scaled[0].right >= 55);
             assert!(mapped_scaled[0].top <= 10 && mapped_scaled[0].bottom >= 35);
         }
+
+        #[test]
+        fn hlsl_avc444_shaders_compile_cleanly() {
+            for entry in [
+                s!("vs_main"),
+                s!("ps_bgra"),
+                s!("ps_bgra_array"),
+                s!("ps_nv12"),
+                s!("ps_nv12_array"),
+                s!("ps_avc444_main"),
+                s!("ps_avc444_main_array"),
+                s!("ps_avc444_aux_v1"),
+                s!("ps_avc444_aux_v1_array"),
+                s!("ps_avc444_aux_v2"),
+                s!("ps_avc444_aux_v2_array"),
+                s!("ps_avc444_display"),
+            ] {
+                let target = if unsafe { entry.as_bytes() } == b"vs_main" {
+                    s!("vs_4_0")
+                } else {
+                    s!("ps_4_0")
+                };
+                let bytecode = compile_shader(entry, target).expect("HLSL shader must compile");
+                assert!(!bytecode.is_empty());
+            }
+        }
+    }
+
+    impl D3d11Presenter {
+        fn create_scissor_rasterizer(device: &ID3D11Device) -> CoreResult<ID3D11RasterizerState> {
+            let desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut state = None;
+            unsafe {
+                device
+                    .CreateRasterizerState(&desc, Some(&mut state))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreateRasterizerState: {e}")))?;
+            }
+            Ok(state.unwrap())
+        }
+
+        fn create_write_mask_blend(
+            device: &ID3D11Device,
+            write_mask: u8,
+        ) -> CoreResult<ID3D11BlendState> {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                RenderTargetWriteMask: write_mask,
+                ..Default::default()
+            };
+            let mut state = None;
+            unsafe {
+                device
+                    .CreateBlendState(&desc, Some(&mut state))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreateBlendState: {e}")))?;
+            }
+            Ok(state.unwrap())
+        }
+
+        fn create_avc444_cb(device: &ID3D11Device) -> CoreResult<ID3D11Buffer> {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<Avc444Params>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut buf = None;
+            unsafe {
+                device
+                    .CreateBuffer(&desc, None, Some(&mut buf))
+                    .map_err(|e| CoreError::RenderBackend(format!("CreateBuffer(cb): {e}")))?;
+            }
+            Ok(buf.unwrap())
+        }
+
+        fn ensure_avc444_target<'a>(
+            device: &ID3D11Device,
+            slot: &'a mut Option<Avc444Target>,
+            width: u32,
+            height: u32,
+        ) -> CoreResult<&'a Avc444Target> {
+            let tex_w = width.next_multiple_of(2).max(2);
+            let tex_h = height.next_multiple_of(2).max(2);
+            let needs_new = slot
+                .as_ref()
+                .map(|t| t.tex_w != tex_w || t.tex_h != tex_h || t.width != width || t.height != height)
+                .unwrap_or(true);
+            if needs_new {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: tex_w,
+                    Height: tex_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut tex = None;
+                let mut rtv = None;
+                let mut srv = None;
+                unsafe {
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .map_err(|e| CoreError::RenderBackend(format!("CreateTexture2D(avc444): {e}")))?;
+                    let t = tex.as_ref().unwrap();
+                    device
+                        .CreateRenderTargetView(t, None, Some(&mut rtv))
+                        .map_err(|e| CoreError::RenderBackend(format!("CreateRTV(avc444): {e}")))?;
+                    device
+                        .CreateShaderResourceView(t, None, Some(&mut srv))
+                        .map_err(|e| CoreError::RenderBackend(format!("CreateSRV(avc444): {e}")))?;
+                }
+                *slot = Some(Avc444Target {
+                    width,
+                    height,
+                    tex_w,
+                    tex_h,
+                    tex: tex.unwrap(),
+                    rtv: rtv.unwrap(),
+                    srv: srv.unwrap(),
+                });
+            }
+            Ok(slot.as_ref().unwrap())
+        }
+    }
+
+    fn build_chroma_scissors(
+        rects: &[DirtyRect],
+        width: u32,
+        height: u32,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> Vec<RECT> {
+        if rects.is_empty() {
+            return vec![RECT {
+                left: 0,
+                top: 0,
+                right: tex_w as i32,
+                bottom: tex_h as i32,
+            }];
+        }
+        let mut out = Vec::with_capacity(rects.len());
+        for r in rects {
+            let c = r.clamp(width, height);
+            if c.is_empty() {
+                continue;
+            }
+            let left = (c.x & !1) as i32;
+            let top = (c.y & !1) as i32;
+            let right = (c.x + c.width).next_multiple_of(2).min(tex_w) as i32;
+            let bottom = (c.y + c.height).next_multiple_of(2).min(tex_h) as i32;
+            if left < right && top < bottom {
+                out.push(RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+        if out.is_empty() {
+            out.push(RECT {
+                left: 0,
+                top: 0,
+                right: tex_w as i32,
+                bottom: tex_h as i32,
+            });
+        }
+        out
     }
 }
 

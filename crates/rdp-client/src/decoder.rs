@@ -33,6 +33,7 @@ mod ffmpeg_ffi {
         pub height: libc_int,
         pub subresource_index: u32,
         pub texture_ptr: *mut c_void,
+        pub av_frame_ref: *mut c_void,
     }
 
     #[allow(non_camel_case_types)]
@@ -55,15 +56,30 @@ mod ffmpeg_ffi {
             len: libc_int,
             out: *mut FfmpegD3d11Frame,
         ) -> libc_int;
+        pub fn ffmpeg_h264_release_d3d11_frame(av_frame_ref: *mut c_void);
         pub fn ffmpeg_h264_reset(ctx: *mut FfmpegH264Ctx);
         pub fn ffmpeg_h264_destroy(ctx: *mut FfmpegH264Ctx);
     }
 }
 
-/// RAII COM guard releasing an `AddRef`d `ID3D11Texture2D` when the `FrameSurface` is dropped.
+/// RAII COM + AVFrame guard releasing both the cloned `AVFrame` reference (returning the
+/// D3D11VA array slice to FFmpeg's pool only after presentation completes) and the `AddRef`d
+/// `ID3D11Texture2D` when the `FrameSurface` is dropped.
 #[cfg(windows)]
-#[allow(dead_code)]
-struct ComTextureGuard(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D);
+struct ComTextureGuard {
+    _tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    av_frame_ref: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl Drop for ComTextureGuard {
+    fn drop(&mut self) {
+        if !self.av_frame_ref.is_null() {
+            unsafe { ffmpeg_ffi::ffmpeg_h264_release_d3d11_frame(self.av_frame_ref) };
+            self.av_frame_ref = std::ptr::null_mut();
+        }
+    }
+}
 
 #[cfg(windows)]
 // SAFETY: `ID3D11Texture2D` COM refcounting and shared multithread-protected D3D11 textures
@@ -378,6 +394,7 @@ impl H264Decoder for FfmpegH264Decoder {
             height: 0,
             subresource_index: 0,
             texture_ptr: std::ptr::null_mut(),
+            av_frame_ref: std::ptr::null_mut(),
         };
         let rc = unsafe {
             ffmpeg_ffi::ffmpeg_h264_decode_d3d11(
@@ -405,7 +422,10 @@ impl H264Decoder for FfmpegH264Decoder {
             )
         };
         let guard: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-            std::sync::Arc::new(ComTextureGuard(com_tex));
+            std::sync::Arc::new(ComTextureGuard {
+                _tex: com_tex,
+                av_frame_ref: out.av_frame_ref,
+            });
 
         Some(Ok(GpuTextureFrame {
             width: out.width as u32,

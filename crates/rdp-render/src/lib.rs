@@ -241,7 +241,10 @@ impl Win32ViewportPresenter {
                     self.set_remote_resolution(fw, fh);
                 }
             }
-            if !matches!(surface, FrameSurface::D3d11Texture { .. }) {
+            if !matches!(
+                surface,
+                FrameSurface::D3d11Texture { .. } | FrameSurface::D3d11Avc444 { .. }
+            ) {
                 self.last_surface = Some(surface.clone());
             }
         }

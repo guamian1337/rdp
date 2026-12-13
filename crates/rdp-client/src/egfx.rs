@@ -3,16 +3,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use ironrdp_egfx::avc444::Avc444Layout;
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
-use ironrdp_egfx::decode::{DecoderFactory, GpuTextureFrame, H264Decoder};
+use ironrdp_egfx::decode::{DecoderFactory, GpuAvc444Update, GpuTextureFrame, H264Decoder};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use rdp_core::{
-    BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes, FrameSurface,
-    RdpEvent,
+    Avc444LayoutKind, BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes,
+    FrameSurface, RdpEvent,
 };
 use tracing::{debug, info, warn};
 
@@ -348,6 +349,78 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
             height: frame.height,
             subresource_index: frame.subresource_index,
             texture,
+        }));
+        true
+    }
+
+    fn wants_gpu_avc444(&self) -> bool {
+        self.event_tx.is_some() && !self.avc420_only
+    }
+
+    fn on_gpu_avc444(&mut self, update: GpuAvc444Update) -> bool {
+        let Some(tx) = &self.event_tx else {
+            return false;
+        };
+        if update.output_w == 0 || update.output_h == 0 {
+            return false;
+        }
+        let convert_view = |view: Option<(GpuTextureFrame, Vec<ExclusiveRectangle>)>| -> Option<(
+            D3d11TextureHandle,
+            u32,
+            u32,
+            u32,
+            Vec<DirtyRect>,
+        )> {
+            let (frame, rects) = view?;
+            let texture = match frame.release_guard {
+                Some(guard) => {
+                    D3d11TextureHandle::with_guard(frame.texture_ptr as *mut std::ffi::c_void, guard)
+                }
+                None => D3d11TextureHandle::from_raw_addr(frame.texture_ptr),
+            }?;
+            let dirty_rects: Vec<DirtyRect> = rects
+                .iter()
+                .filter_map(|r| {
+                    let x = u32::from(r.left);
+                    let y = u32::from(r.top);
+                    let w = u32::from(r.right.saturating_sub(r.left));
+                    let h = u32::from(r.bottom.saturating_sub(r.top));
+                    let d = DirtyRect::new(x, y, w, h).clamp(update.output_w, update.output_h);
+                    (!d.is_empty()).then_some(d)
+                })
+                .collect();
+            Some((
+                texture,
+                frame.subresource_index,
+                frame.width,
+                frame.height,
+                dirty_rects,
+            ))
+        };
+
+        let main = convert_view(update.main);
+        let aux = convert_view(update.aux);
+        if main.is_none() && aux.is_none() {
+            return false;
+        }
+
+        self.state.set_gpu_zero_copy(true);
+        let codec = match update.layout {
+            Avc444Layout::V1 => Codec1Type::Avc444,
+            Avc444Layout::V2 => Codec1Type::Avc444v2,
+        };
+        self.state.record_bitmap_update(codec);
+
+        let layout = match update.layout {
+            Avc444Layout::V1 => Avc444LayoutKind::V1,
+            Avc444Layout::V2 => Avc444LayoutKind::V2,
+        };
+        let _ = tx.send(RdpEvent::Frame(FrameSurface::D3d11Avc444 {
+            width: update.output_w,
+            height: update.output_h,
+            layout,
+            main,
+            aux,
         }));
         true
     }

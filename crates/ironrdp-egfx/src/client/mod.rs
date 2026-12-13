@@ -86,7 +86,7 @@ use crate::cache::{
 use crate::compositor::{Compositor, OutputUpdate};
 use crate::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult,
-    GpuTextureFrame, H264Decoder, Yuv420Frame,
+    GpuAvc444Update, GpuTextureFrame, H264Decoder, Yuv420Frame,
 };
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
@@ -431,6 +431,17 @@ pub trait GraphicsPipelineHandler: Send {
     /// Called when an H.264 frame was decoded directly to a GPU texture (`decode_gpu`).
     /// Return `true` if the handler consumed/presented the GPU frame (skipping CPU compositing).
     fn on_gpu_surface(&mut self, _surface_id: u16, _frame: GpuTextureFrame) -> bool {
+        false
+    }
+
+    /// Returns `true` if this handler can consume zero-copy GPU AVC444 updates via [`Self::on_gpu_avc444`].
+    fn wants_gpu_avc444(&self) -> bool {
+        false
+    }
+
+    /// Called on AVC444 updates when the target surface is mapped at `(0, 0)` on the output and
+    /// both views (as present) decoded directly to GPU textures. Return `true` to skip CPU compositing.
+    fn on_gpu_avc444(&mut self, _update: GpuAvc444Update) -> bool {
         false
     }
 
@@ -1739,6 +1750,67 @@ impl GraphicsPipelineClient {
         // and its pixel data. Shared by the no-regionRects fallback and the
         // per-region loop so the BitmapUpdate shape lives in one place (mirrors
         // the `emit_update` closure on the uncompressed path).
+        let (out_w, out_h) = self.compositor.output_dimensions();
+        let is_mapped_origin = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.is_mapped && s.output_origin_x == 0 && s.output_origin_y == 0);
+        if is_mapped_origin && out_w > 0 && out_h > 0 && self.handler.wants_bgra_patches() {
+            if let DecodedPicture::Yuv420(picture) = frame {
+                if region_rectangles.is_empty() {
+                    let full_rect = ExclusiveRectangle {
+                        left: 0,
+                        top: 0,
+                        right: dest_width,
+                        bottom: dest_height,
+                    };
+                    let needed = usize::from(dest_width) * usize::from(dest_height) * 4;
+                    let mut buf = self.handler.take_bgra_patch_buffer(needed);
+                    picture.region_to_bgra_into(&full_rect, &mut buf);
+                    if self.handler.on_bgra_patches(
+                        surface_id,
+                        u32::from(out_w),
+                        u32::from(out_h),
+                        vec![(dest_rect.clone(), buf)],
+                    ) {
+                        return Ok(());
+                    }
+                } else {
+                    let frame_w = u16::try_from(frame.width()).unwrap_or(u16::MAX);
+                    let frame_h = u16::try_from(frame.height()).unwrap_or(u16::MAX);
+                    let mut patches = Vec::with_capacity(region_rectangles.len());
+                    for region in region_rectangles {
+                        let clip_right = region.right.min(surface_bounds.0).min(frame_w);
+                        let clip_bottom = region.bottom.min(surface_bounds.1).min(frame_h);
+                        if region.left >= clip_right || region.top >= clip_bottom {
+                            continue;
+                        }
+                        let clipped = ExclusiveRectangle {
+                            left: region.left,
+                            top: region.top,
+                            right: clip_right,
+                            bottom: clip_bottom,
+                        };
+                        let pw = usize::from(clipped.right - clipped.left);
+                        let ph = usize::from(clipped.bottom - clipped.top);
+                        let mut buf = self.handler.take_bgra_patch_buffer(pw * ph * 4);
+                        picture.region_to_bgra_into(&clipped, &mut buf);
+                        patches.push((clipped, buf));
+                    }
+                    if patches.is_empty()
+                        || self.handler.on_bgra_patches(
+                            surface_id,
+                            u32::from(out_w),
+                            u32::from(out_h),
+                            patches,
+                        )
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let compositor = &mut self.compositor;
         let handler = &mut self.handler;
         let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
@@ -1897,6 +1969,55 @@ impl GraphicsPipelineClient {
         views: &Avc444Views,
         (main, auxiliary): (Option<&[u8]>, Option<&[u8]>),
     ) -> PduResult<()> {
+        let (out_w, out_h) = self.compositor.output_dimensions();
+        let is_mapped_origin = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.is_mapped && s.output_origin_x == 0 && s.output_origin_y == 0);
+        if is_mapped_origin && out_w > 0 && out_h > 0 && self.handler.wants_gpu_avc444() {
+            let gpu_res = self.surface_h264_decoder(surface_id).and_then(|decoder| {
+                let decoder = decoder.ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+                let main_gpu = match main {
+                    Some(data) => match decoder.decode_gpu(data) {
+                        Some(Ok(frame)) => Some(Ok(frame)),
+                        Some(Err(e)) => Some(Err(e)),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
+                let aux_gpu = match auxiliary {
+                    Some(data) => match decoder.decode_gpu(data) {
+                        Some(Ok(frame)) => Some(Ok(frame)),
+                        Some(Err(e)) => Some(Err(e)),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
+                let main_frame = main_gpu.transpose().map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                let aux_frame = aux_gpu.transpose().map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                Ok(Some((main_frame, aux_frame)))
+            })?;
+
+            if let Some((main_frame, aux_frame)) = gpu_res {
+                let layout = if views.codec_id == Codec1Type::Avc444 {
+                    Avc444Layout::V1
+                } else {
+                    Avc444Layout::V2
+                };
+                let update = GpuAvc444Update {
+                    surface_id,
+                    output_w: u32::from(out_w),
+                    output_h: u32::from(out_h),
+                    layout,
+                    main: main_frame.map(|f| (f, views.main.clone().unwrap_or_default())),
+                    aux: aux_frame.map(|f| (f, views.auxiliary.clone().unwrap_or_default())),
+                };
+                if self.handler.on_gpu_avc444(update) {
+                    return Ok(());
+                }
+            }
+        }
+
         // Taken before the decoder borrows `self`, and put back once the views are applied.
         let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         let decoded = self.surface_h264_decoder(surface_id).and_then(|decoder| {

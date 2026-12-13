@@ -52,6 +52,7 @@ typedef struct FfmpegD3d11Frame {
     int height;
     uint32_t subresource_index;
     void* texture_ptr;
+    void* av_frame_ref;
 } FfmpegD3d11Frame;
 
 static enum AVPixelFormat get_d3d11_format(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts) {
@@ -272,7 +273,15 @@ int ffmpeg_h264_decode_d3d11(
     out->height = ctx->frame->height;
     out->subresource_index = subresource;
     out->texture_ptr = (void*)tex;
+    out->av_frame_ref = (void*)av_frame_clone(ctx->frame);
     return 0;
+}
+
+void ffmpeg_h264_release_d3d11_frame(void* av_frame_ref) {
+    AVFrame* f = (AVFrame*)av_frame_ref;
+    if (f) {
+        av_frame_free(&f);
+    }
 }
 
 void ffmpeg_h264_reset(FfmpegH264Ctx* ctx) {
