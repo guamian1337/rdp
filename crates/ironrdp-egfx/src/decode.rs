@@ -88,6 +88,97 @@ impl fmt::Debug for DecodedFrame {
 // Decoded YUV 4:2:0 Picture
 // ============================================================================
 
+/// Borrowed read-only YUV 4:2:0 planar view, avoiding intermediate `Vec<u8>` copies when
+/// a decoder (such as FFmpeg) exposes decoded planes directly.
+#[derive(Clone, Copy)]
+pub struct Yuv420View<'a> {
+    width: u16,
+    height: u16,
+    y: &'a [u8],
+    luma_stride: usize,
+    u: &'a [u8],
+    v: &'a [u8],
+    chroma_stride: usize,
+}
+
+impl<'a> Yuv420View<'a> {
+    /// Creates a borrowed YUV 4:2:0 view after validating plane lengths.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Yuv420Frame::new, taking the same planes and strides"
+    )]
+    pub fn new(
+        width: u16,
+        height: u16,
+        y: &'a [u8],
+        luma_stride: usize,
+        u: &'a [u8],
+        v: &'a [u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<Self> {
+        Yuv420Frame::check_planes(width, height, y, luma_stride, u, v, chroma_stride)?;
+        Ok(Self {
+            width,
+            height,
+            y,
+            luma_stride,
+            u,
+            v,
+            chroma_stride,
+        })
+    }
+
+    #[inline]
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    #[inline]
+    pub fn luma_row(&self, row: usize) -> Option<&'a [u8]> {
+        plane_row(
+            self.y,
+            self.luma_stride,
+            usize::from(self.width),
+            usize::from(self.height),
+            row,
+        )
+    }
+
+    #[inline]
+    pub fn u_row(&self, row: usize) -> Option<&'a [u8]> {
+        plane_row(
+            self.u,
+            self.chroma_stride,
+            usize::from(self.width.div_ceil(2)),
+            usize::from(self.height.div_ceil(2)),
+            row,
+        )
+    }
+
+    #[inline]
+    pub fn v_row(&self, row: usize) -> Option<&'a [u8]> {
+        plane_row(
+            self.v,
+            self.chroma_stride,
+            usize::from(self.width.div_ceil(2)),
+            usize::from(self.height.div_ceil(2)),
+            row,
+        )
+    }
+}
+
+impl<'a> From<&'a Yuv420Frame> for Yuv420View<'a> {
+    #[inline]
+    fn from(frame: &'a Yuv420Frame) -> Self {
+        frame.as_view()
+    }
+}
+
 /// Planes of a decoded YUV 4:2:0 picture
 ///
 /// The chroma planes are half the luma plane's width and height, rounded up.
@@ -186,6 +277,20 @@ impl Yuv420Frame {
         self.width = width;
         self.height = height;
         Ok(())
+    }
+
+    /// Returns a zero-copy borrowed [`Yuv420View`] of this frame's planes.
+    #[inline]
+    pub fn as_view(&self) -> Yuv420View<'_> {
+        Yuv420View {
+            width: self.width,
+            height: self.height,
+            y: &self.y,
+            luma_stride: self.luma_stride,
+            u: &self.u,
+            v: &self.v,
+            chroma_stride: self.chroma_stride,
+        }
     }
 
     /// Picture width in pixels.
@@ -638,6 +743,17 @@ pub trait H264Decoder: Send {
         Ok(())
     }
 
+    /// Decodes H.264 NAL units and passes a borrowed [`Yuv420View`] directly to `f`, avoiding
+    /// intermediate plane copies when supported. Returns `Ok(true)` if handled, or `Ok(false)`
+    /// without consuming `data` to fall back to [`Self::decode_yuv420_into`].
+    fn decode_yuv420_with(
+        &mut self,
+        _data: &[u8],
+        _f: &mut dyn FnMut(&Yuv420View<'_>),
+    ) -> DecoderResult<bool> {
+        Ok(false)
+    }
+
     /// Optionally decodes directly into a GPU texture for zero-copy presentation.
     fn decode_gpu(&mut self, data: &[u8]) -> Option<DecoderResult<GpuTextureFrame>> {
         let _ = data;
@@ -928,6 +1044,23 @@ mod tests {
         assert_eq!(bgra.len(), rgba.len());
         for (b, r) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
             assert_eq!(b, [r[2], r[1], r[0], 0xFF]);
+        }
+    }
+
+    #[test]
+    fn yuv420_view_matches_frame_rows() {
+        let y: Vec<u8> = (0..64 * 32).map(|i| (i & 0xFF) as u8).collect();
+        let u: Vec<u8> = (0..32 * 16).map(|i| ((i * 3) & 0xFF) as u8).collect();
+        let v: Vec<u8> = (0..32 * 16).map(|i| ((i * 5) & 0xFF) as u8).collect();
+        let frame = Yuv420Frame::new(64, 32, y.clone(), 64, u.clone(), v.clone(), 32).unwrap();
+        let view = Yuv420View::new(64, 32, &y, 64, &u, &v, 32).unwrap();
+        assert_eq!((view.width(), view.height()), (frame.width(), frame.height()));
+        for row in 0..32 {
+            assert_eq!(view.luma_row(row), frame.luma_row(row));
+        }
+        for row in 0..16 {
+            assert_eq!(view.u_row(row), frame.u_row(row));
+            assert_eq!(view.v_row(row), frame.v_row(row));
         }
     }
 }

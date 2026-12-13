@@ -213,6 +213,7 @@ impl SessionManager {
 
         let dev_handle = presenter_inner.device_handle();
         let _ = cmd_tx.send(RdpCommand::AttachD3d11Device(dev_handle));
+        let _ = cmd_tx.send(RdpCommand::AttachSharedDib(Some(presenter_inner.shared_dib())));
 
         let presenter = Arc::new(Mutex::new(presenter_inner));
         let stats_cache = Arc::new(Mutex::new(Option::<(PresentStats, FrameSurfaceKind)>::None));

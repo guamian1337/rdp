@@ -1,9 +1,9 @@
 //! MS-RDPEGFX (Graphics Pipeline Extension) handler and dirty-rect helpers.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use ironrdp_egfx::avc444::Avc444Layout;
+use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
 use ironrdp_egfx::decode::{DecoderFactory, GpuAvc444Update, GpuTextureFrame, H264Decoder};
 use ironrdp_egfx::pdu::{
@@ -13,7 +13,7 @@ use ironrdp_egfx::pdu::{
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use rdp_core::{
     Avc444LayoutKind, BgraPatch, D3d11DeviceHandle, D3d11TextureHandle, DirtyRect, FrameBytes,
-    FrameSurface, RdpEvent,
+    FrameSurface, RdpEvent, SharedDibBuffer,
 };
 use tracing::{debug, info, warn};
 
@@ -190,6 +190,7 @@ pub struct ClientEgfxHandler {
     patch_tx: crossbeam_channel::Sender<Vec<u8>>,
     patch_rx: crossbeam_channel::Receiver<Vec<u8>>,
     avc420_only: bool,
+    shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
 }
 
 impl ClientEgfxHandler {
@@ -209,6 +210,15 @@ impl ClientEgfxHandler {
         event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
         avc420_only: bool,
     ) -> Self {
+        Self::with_options_and_dib(state, event_tx, avc420_only, None)
+    }
+
+    pub fn with_options_and_dib(
+        state: Arc<EgfxState>,
+        event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+        avc420_only: bool,
+        shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
+    ) -> Self {
         let (patch_tx, patch_rx) = crossbeam_channel::bounded(8);
         Self {
             state,
@@ -216,6 +226,7 @@ impl ClientEgfxHandler {
             patch_tx,
             patch_rx,
             avc420_only,
+            shared_dib,
         }
     }
 
@@ -425,6 +436,76 @@ impl GraphicsPipelineHandler for ClientEgfxHandler {
         true
     }
 
+    fn write_bgra_patches_direct(
+        &mut self,
+        _surface_id: u16,
+        output_w: u32,
+        output_h: u32,
+        frame: &Yuv444Frame,
+        rects: &[ExclusiveRectangle],
+    ) -> bool {
+        let Some(tx) = &self.event_tx else {
+            return false;
+        };
+        let Some(shared_dib) = &self.shared_dib else {
+            return false;
+        };
+        if rects.is_empty() || output_w == 0 || output_h == 0 {
+            return false;
+        }
+        let mut dirty_rects = Vec::with_capacity(rects.len());
+        {
+            let Ok(mut dib) = shared_dib.lock() else {
+                return false;
+            };
+            if dib.dimensions() != (output_w, output_h) {
+                return false;
+            }
+            let stride = dib.stride();
+            let row_bytes = (output_w as usize).saturating_mul(4);
+            if stride < row_bytes {
+                return false;
+            }
+            let Some(dst) = dib.as_mut_slice() else {
+                return false;
+            };
+            for rect in rects {
+                let x = u32::from(rect.left);
+                let y = u32::from(rect.top);
+                let w = u32::from(rect.right.saturating_sub(rect.left));
+                let h = u32::from(rect.bottom.saturating_sub(rect.top));
+                let dirty = DirtyRect::new(x, y, w, h).clamp(output_w, output_h);
+                if dirty.is_empty() {
+                    continue;
+                }
+                let start_off = (dirty.y as usize) * stride + (dirty.x as usize) * 4;
+                if start_off >= dst.len() {
+                    return false;
+                }
+                let clamped_rect = ExclusiveRectangle {
+                    left: dirty.x as u16,
+                    top: dirty.y as u16,
+                    right: (dirty.x + dirty.width) as u16,
+                    bottom: (dirty.y + dirty.height) as u16,
+                };
+                if !frame.to_bgra_into_strided(&clamped_rect, &mut dst[start_off..], stride) {
+                    return false;
+                }
+                dirty_rects.push(dirty);
+            }
+        }
+        if dirty_rects.is_empty() {
+            return true;
+        }
+        self.state.record_bitmap_update(Codec1Type::Avc444);
+        let _ = tx.send(RdpEvent::Frame(FrameSurface::DibDirty {
+            width: output_w,
+            height: output_h,
+            dirty_rects,
+        }));
+        true
+    }
+
     fn wants_bgra_patches(&self) -> bool {
         self.event_tx.is_some()
     }
@@ -545,10 +626,25 @@ pub fn build_egfx_client_with_options(
     event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
     avc420_only: bool,
 ) -> GraphicsPipelineClient {
-    let handler = Box::new(ClientEgfxHandler::with_options(
+    build_egfx_client_with_dib(state, enable_h264, d3d11_device, event_tx, avc420_only, None)
+}
+
+/// Builds a configured [`GraphicsPipelineClient`] with optional D3D11VA zero-copy GPU output,
+/// `event_tx`, `avc420_only` negotiation, and an optional shared CPU `CreateDIBSection` buffer
+/// for direct strided AVC444 writes.
+pub fn build_egfx_client_with_dib(
+    state: Arc<EgfxState>,
+    enable_h264: bool,
+    d3d11_device: Option<D3d11DeviceHandle>,
+    event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+    avc420_only: bool,
+    shared_dib: Option<Arc<Mutex<SharedDibBuffer>>>,
+) -> GraphicsPipelineClient {
+    let handler = Box::new(ClientEgfxHandler::with_options_and_dib(
         Arc::clone(&state),
         event_tx,
         avc420_only,
+        shared_dib,
     ));
     let (h264_decoder, factory) = create_egfx_decoder_and_factory(&state, d3d11_device, enable_h264);
     let mut client = GraphicsPipelineClient::new(handler, h264_decoder);

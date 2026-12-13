@@ -2,6 +2,7 @@
 
 use ironrdp_egfx::decode::{
     DecodedFrame, DecoderError, DecoderResult, GpuTextureFrame, H264Decoder, Yuv420Frame,
+    Yuv420View,
 };
 use rdp_core::{
     CoreError, CoreResult, D3d11DeviceHandle, DirtyRect, EncodedVideoFrame, FrameBytes,
@@ -94,6 +95,7 @@ unsafe impl Sync for ComTextureGuard {}
 pub struct FfmpegH264Decoder {
     ctx: std::ptr::NonNull<ffmpeg_ffi::FfmpegH264Ctx>,
     hw_d3d11: bool,
+    fallback_yuv: Yuv420Frame,
 }
 
 #[cfg(windows)]
@@ -109,7 +111,11 @@ impl FfmpegH264Decoder {
         let raw = unsafe {
             ffmpeg_ffi::ffmpeg_h264_create(i32::from(prefer_hw_d3d11), dev_ptr)
         };
-        std::ptr::NonNull::new(raw).map(|ctx| Self { ctx, hw_d3d11 })
+        std::ptr::NonNull::new(raw).map(|ctx| Self {
+            ctx,
+            hw_d3d11,
+            fallback_yuv: Yuv420Frame::default(),
+        })
     }
 
     fn decode_raw(&mut self, data: &[u8]) -> DecoderResult<ffmpeg_ffi::FfmpegDecodedFrame> {
@@ -379,6 +385,60 @@ impl H264Decoder for FfmpegH264Decoder {
         }
         *out = Self::raw_frame_to_yuv420(&frame)?;
         Ok(())
+    }
+
+    fn decode_yuv420_with(
+        &mut self,
+        data: &[u8],
+        f: &mut dyn FnMut(&Yuv420View<'_>),
+    ) -> DecoderResult<bool> {
+        let frame = self.decode_raw(data)?;
+        if frame.format == 0 {
+            let width_u16 = u16::try_from(frame.width)
+                .map_err(|_| DecoderError::msg("decoded width exceeds u16::MAX"))?;
+            let height_u16 = u16::try_from(frame.height)
+                .map_err(|_| DecoderError::msg("decoded height exceeds u16::MAX"))?;
+            let w = usize::from(width_u16);
+            let h = usize::from(height_u16);
+            let cw = w.div_ceil(2);
+            let ch = h.div_ceil(2);
+            let y_stride = usize::try_from(frame.linesize[0])
+                .map_err(|_| DecoderError::msg("negative Y stride"))?;
+            let u_stride = usize::try_from(frame.linesize[1])
+                .map_err(|_| DecoderError::msg("negative U stride"))?;
+            let v_stride = usize::try_from(frame.linesize[2])
+                .map_err(|_| DecoderError::msg("negative V stride"))?;
+            if frame.data[0].is_null()
+                || frame.data[1].is_null()
+                || frame.data[2].is_null()
+                || y_stride < w
+                || u_stride < cw
+                || v_stride < cw
+            {
+                return Err(DecoderError::msg("invalid U/V planes"));
+            }
+            if u_stride == v_stride {
+                let y_len = y_stride
+                    .checked_mul(h)
+                    .ok_or_else(|| DecoderError::msg("Y plane size overflow"))?;
+                let uv_len = u_stride
+                    .checked_mul(ch)
+                    .ok_or_else(|| DecoderError::msg("UV plane size overflow"))?;
+                let (y, u, v) = unsafe {
+                    (
+                        std::slice::from_raw_parts(frame.data[0], y_len),
+                        std::slice::from_raw_parts(frame.data[1], uv_len),
+                        std::slice::from_raw_parts(frame.data[2], uv_len),
+                    )
+                };
+                let view = Yuv420View::new(width_u16, height_u16, y, y_stride, u, v, u_stride)?;
+                f(&view);
+                return Ok(true);
+            }
+        }
+        self.fallback_yuv = Self::raw_frame_to_yuv420(&frame)?;
+        f(&self.fallback_yuv.as_view());
+        Ok(true)
     }
 
     fn decode_gpu(&mut self, data: &[u8]) -> Option<DecoderResult<GpuTextureFrame>> {

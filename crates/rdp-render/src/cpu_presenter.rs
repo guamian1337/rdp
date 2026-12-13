@@ -1,4 +1,6 @@
-use rdp_core::{CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode};
+use std::sync::{Arc, Mutex};
+
+use rdp_core::{CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode, SharedDibBuffer};
 use tracing::warn;
 
 use crate::coords::compute_dest_rect;
@@ -151,8 +153,17 @@ pub struct CpuPresenter {
     scale_scratch: Vec<u8>,
     #[cfg(not(windows))]
     framebuffer: Vec<u8>,
+    shared_dib: Arc<Mutex<SharedDibBuffer>>,
     last_dirty_rects: Vec<DirtyRect>,
     last_fb_resized: bool,
+}
+
+impl Drop for CpuPresenter {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared_dib.lock() {
+            guard.clear();
+        }
+    }
 }
 
 impl Default for CpuPresenter {
@@ -180,8 +191,22 @@ impl CpuPresenter {
             scale_scratch: Vec::new(),
             #[cfg(not(windows))]
             framebuffer: Vec::new(),
+            shared_dib: Arc::new(Mutex::new(SharedDibBuffer::default())),
             last_dirty_rects: Vec::new(),
             last_fb_resized: false,
+        }
+    }
+
+    /// Returns a handle to the shared `CreateDIBSection` pixel descriptor for direct
+    /// zero-copy writes from `rdp-client` when CPU presentation is active.
+    pub fn shared_dib(&self) -> Arc<Mutex<SharedDibBuffer>> {
+        Arc::clone(&self.shared_dib)
+    }
+
+    /// Invalidates the shared DIB descriptor (e.g. when switching away from CPU presentation).
+    pub fn invalidate_shared_dib(&self) {
+        if let Ok(mut guard) = self.shared_dib.lock() {
+            guard.clear();
         }
     }
 
@@ -207,8 +232,21 @@ impl CpuPresenter {
 
         #[cfg(windows)]
         {
+            if let Ok(mut guard) = self.shared_dib.lock() {
+                guard.clear();
+            }
             self.dib = None;
-            self.dib = Some(DibBacking::create(width, height)?);
+            let new_dib = DibBacking::create(width, height)?;
+            if let Ok(mut guard) = self.shared_dib.lock() {
+                guard.set(
+                    new_dib.bits,
+                    new_dib.len,
+                    width,
+                    height,
+                    (width as usize) * 4,
+                );
+            }
+            self.dib = Some(new_dib);
         }
 
         #[cfg(not(windows))]
@@ -402,6 +440,38 @@ impl CpuPresenter {
                 )?;
                 self.last_dirty_rects = vec![DirtyRect::full(*width, *height)];
                 Ok(1)
+            }
+
+            FrameSurface::DibDirty {
+                width,
+                height,
+                dirty_rects,
+            } => {
+                if *width == 0 || *height == 0 {
+                    self.last_dirty_rects.clear();
+                    return Ok(0);
+                }
+                if self.fb_width != *width || self.fb_height != *height {
+                    self.last_dirty_rects.clear();
+                    return Ok(0);
+                }
+                #[cfg(windows)]
+                if self.dib.is_none() {
+                    self.last_dirty_rects.clear();
+                    return Ok(0);
+                }
+                let rects: Vec<DirtyRect> = if dirty_rects.is_empty() {
+                    vec![DirtyRect::full(*width, *height)]
+                } else {
+                    dirty_rects
+                        .iter()
+                        .map(|r| r.clamp(*width, *height))
+                        .filter(|r| !r.is_empty())
+                        .collect()
+                };
+                let count = rects.len();
+                self.last_dirty_rects = rects;
+                Ok(count)
             }
 
             FrameSurface::D3d11Texture { .. } | FrameSurface::D3d11Avc444 { .. } => {
@@ -1062,5 +1132,36 @@ mod tests {
         let row_bytes = (w * 4) as usize;
         assert_eq!(&fb[2 * row_bytes..6 * row_bytes], &band[..]);
         assert!(fb[0..2 * row_bytes].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn shared_dib_and_dib_dirty_update_records_dirty_rects_without_copy() {
+        let mut presenter = CpuPresenter::new();
+        let shared = presenter.shared_dib();
+        let init = FrameSurface::BgraDirty {
+            width: 32,
+            height: 16,
+            stride: 32 * 4,
+            data: FrameBytes::from(vec![0x11u8; 32 * 16 * 4]),
+            dirty_rects: vec![DirtyRect::full(32, 16)],
+        };
+        assert_eq!(presenter.update_framebuffer(&init).unwrap(), 1);
+        {
+            let mut guard = shared.lock().unwrap();
+            assert_eq!(guard.dimensions(), (32, 16));
+            assert_eq!(guard.stride(), 32 * 4);
+            let slice = guard.as_mut_slice().unwrap();
+            slice[0..4].copy_from_slice(&[0x22, 0x33, 0x44, 0xFF]);
+        }
+        let dirty = FrameSurface::DibDirty {
+            width: 32,
+            height: 16,
+            dirty_rects: vec![DirtyRect::new(0, 0, 1, 1)],
+        };
+        assert_eq!(presenter.update_framebuffer(&dirty).unwrap(), 1);
+        assert_eq!(&presenter.framebuffer()[0..4], &[0x22, 0x33, 0x44, 0xFF]);
+
+        presenter.invalidate_shared_dib();
+        assert_eq!(shared.lock().unwrap().dimensions(), (0, 0));
     }
 }

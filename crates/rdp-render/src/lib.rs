@@ -24,8 +24,8 @@ pub use nv12::nv12_to_bgra;
 pub use rdp_core::{
     ActiveRenderBackend, CoreError, CoreResult, D3d11DeviceHandle, D3d11DeviceProvider,
     FrameBytes, FrameSurface, GpuAdapterInfo, GpuDeviceConfig, InputCallback, InputEvent,
-    PointerUpdate, PresentStats, RawHwnd, RenderBackend, ScaleMode, ViewportPresenter,
-    ViewportRect,
+    PointerUpdate, PresentStats, RawHwnd, RenderBackend, ScaleMode, SharedDibBuffer,
+    ViewportPresenter, ViewportRect,
 };
 
 struct CpuRenderState {
@@ -176,6 +176,15 @@ impl Win32ViewportPresenter {
                 | FrameSurface::BgraPatches { .. }
                 | FrameSurface::Nv12 { .. }
         )
+    }
+
+    /// Returns the shared `CreateDIBSection` pixel descriptor for direct CPU AVC444 writes.
+    pub fn shared_dib(&self) -> Arc<Mutex<SharedDibBuffer>> {
+        self.cpu_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cpu
+            .shared_dib()
     }
 
     fn full_cpu_surface(&self) -> Option<FrameSurface> {
@@ -683,6 +692,13 @@ impl ViewportPresenter for Win32ViewportPresenter {
     }
 
     fn set_backend(&mut self, backend: RenderBackend) -> CoreResult<ActiveRenderBackend> {
+        if !matches!(backend, RenderBackend::ForceCpu) {
+            self.cpu_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cpu
+                .invalidate_shared_dib();
+        }
         self.config.backend = backend;
         match backend {
             RenderBackend::ForceCpu => {

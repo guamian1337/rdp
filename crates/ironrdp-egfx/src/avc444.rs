@@ -14,7 +14,7 @@
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
-use crate::decode::{DecoderResult, Yuv420Frame};
+use crate::decode::{DecoderResult, Yuv420Frame, Yuv420View};
 
 /// Pixel alignment of H.264 macroblocks, to which views are padded.
 const MACROBLOCK: usize = 16;
@@ -144,7 +144,12 @@ impl Yuv444Frame {
     /// auxiliary view covers them, as for macroblocks in a received luma subframe. Luma is
     /// taken within the rectangles only; chroma for every 2x2 block they touch, since a
     /// block shares its subsampled value.
-    pub fn apply_main_view(&mut self, view: &Yuv420Frame, rects: &[ExclusiveRectangle]) {
+    pub fn apply_main_view<'a>(
+        &mut self,
+        view: impl Into<Yuv420View<'a>>,
+        rects: &[ExclusiveRectangle],
+    ) {
+        let view = view.into();
         for rect in rects {
             let Some(area) = self.chroma_block_area(rect) else {
                 continue;
@@ -187,15 +192,21 @@ impl Yuv444Frame {
     /// Takes the chroma samples the main view leaves out from an auxiliary view, within `rects`.
     ///
     /// The luma and subsampled chroma are the ones the main views left there.
-    pub fn apply_auxiliary_view(&mut self, layout: Avc444Layout, view: &Yuv420Frame, rects: &[ExclusiveRectangle]) {
+    pub fn apply_auxiliary_view<'a>(
+        &mut self,
+        layout: Avc444Layout,
+        view: impl Into<Yuv420View<'a>>,
+        rects: &[ExclusiveRectangle],
+    ) {
+        let view = view.into();
         self.has_auxiliary = true;
         for rect in rects {
             let Some(area) = self.chroma_block_area(rect) else {
                 continue;
             };
             match layout {
-                Avc444Layout::V1 => self.apply_auxiliary_v1(view, &area),
-                Avc444Layout::V2 => self.apply_auxiliary_v2(view, &area),
+                Avc444Layout::V1 => self.apply_auxiliary_v1(&view, &area),
+                Avc444Layout::V2 => self.apply_auxiliary_v2(&view, &area),
             }
         }
     }
@@ -226,6 +237,18 @@ impl Yuv444Frame {
         self.convert_to_4ch_into(rect, true, out_buf);
     }
 
+    /// Converts `rect` directly into a caller-provided strided BGRA buffer `dst` (starting at
+    /// `rect`'s top-left pixel, with `dst_stride` bytes per row). Returns `false` if `rect` is
+    /// empty or `dst` / `dst_stride` is too small.
+    pub fn to_bgra_into_strided(
+        &self,
+        rect: &ExclusiveRectangle,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> bool {
+        self.convert_to_4ch_strided(rect, true, dst, dst_stride)
+    }
+
     fn convert_to_4ch_into(&self, rect: &ExclusiveRectangle, bgra: bool, out_buf: &mut Vec<u8>) {
         let right = usize::from(rect.right.min(self.width));
         let bottom = usize::from(rect.bottom.min(self.height));
@@ -240,56 +263,128 @@ impl Yuv444Frame {
         out_buf.clear();
         out_buf.reserve(needed);
 
-        let row_width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
-        let row_stride = row_width_u32.saturating_mul(4);
-        let plane_stride_u32 = u32::try_from(self.stride).unwrap_or(u32::MAX);
-        let row_bytes = width * 4;
-
         // SAFETY: `spare_capacity_mut()[..needed]` is valid for writes of `needed` bytes and
         // `MaybeUninit<u8>` has identical layout to `u8`. Every stripe/row is fully written by
-        // `yuv444_to_bgra`/`yuv444_to_rgba` (or zero-filled on error) before `set_len(needed)`.
+        // `convert_to_4ch_strided` before `set_len(needed)`.
         let out_slice = unsafe {
             let spare = out_buf.spare_capacity_mut();
             core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), needed)
         };
-
-        if !self.has_auxiliary {
-            let start_off = top * self.stride + left;
-            let planar = yuvutils_rs::YuvPlanarImage {
-                y_plane: &self.y[start_off..],
-                y_stride: plane_stride_u32,
-                u_plane: &self.u[start_off..],
-                u_stride: plane_stride_u32,
-                v_plane: &self.v[start_off..],
-                v_stride: plane_stride_u32,
-                width: row_width_u32,
-                height: u32::try_from(height).unwrap_or(u32::MAX),
-            };
-            let res = if bgra {
-                yuvutils_rs::yuv444_to_bgra(
-                    &planar,
-                    out_slice,
-                    row_stride,
-                    yuvutils_rs::YuvRange::Full,
-                    yuvutils_rs::YuvStandardMatrix::Bt709,
-                )
-            } else {
-                yuvutils_rs::yuv444_to_rgba(
-                    &planar,
-                    out_slice,
-                    row_stride,
-                    yuvutils_rs::YuvRange::Full,
-                    yuvutils_rs::YuvStandardMatrix::Bt709,
-                )
-            };
-            if res.is_err() {
-                out_slice.fill(0);
-            }
+        if self.convert_to_4ch_strided(rect, bgra, out_slice, width * 4) {
             // SAFETY: All `needed` bytes of `out_slice` were initialized above.
             unsafe {
                 out_buf.set_len(needed);
             }
-            return;
+        }
+    }
+
+    fn convert_to_4ch_strided(
+        &self,
+        rect: &ExclusiveRectangle,
+        bgra: bool,
+        out_slice: &mut [u8],
+        out_stride: usize,
+    ) -> bool {
+        let right = usize::from(rect.right.min(self.width));
+        let bottom = usize::from(rect.bottom.min(self.height));
+        let (left, top) = (usize::from(rect.left), usize::from(rect.top));
+        if !(left < right && top < bottom) {
+            return false;
+        }
+        let width = right - left;
+        let height = bottom - top;
+        let row_bytes = width * 4;
+        let min_len = (height - 1) * out_stride + row_bytes;
+        if out_stride < row_bytes || out_slice.len() < min_len {
+            return false;
+        }
+
+        let row_width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
+        let Ok(out_stride_u32) = u32::try_from(out_stride) else {
+            return false;
+        };
+        let plane_stride_u32 = u32::try_from(self.stride).unwrap_or(u32::MAX);
+
+        if !self.has_auxiliary {
+            let full_rows = if out_slice.len() >= height * out_stride {
+                height
+            } else {
+                height - 1
+            };
+            if full_rows > 0 {
+                let start_off = top * self.stride + left;
+                let planar = yuvutils_rs::YuvPlanarImage {
+                    y_plane: &self.y[start_off..],
+                    y_stride: plane_stride_u32,
+                    u_plane: &self.u[start_off..],
+                    u_stride: plane_stride_u32,
+                    v_plane: &self.v[start_off..],
+                    v_stride: plane_stride_u32,
+                    width: row_width_u32,
+                    height: u32::try_from(full_rows).unwrap_or(u32::MAX),
+                };
+                let out_chunk = &mut out_slice[..full_rows * out_stride];
+                let res = if bgra {
+                    yuvutils_rs::yuv444_to_bgra(
+                        &planar,
+                        out_chunk,
+                        out_stride_u32,
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                } else {
+                    yuvutils_rs::yuv444_to_rgba(
+                        &planar,
+                        out_chunk,
+                        out_stride_u32,
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                };
+                if res.is_err() {
+                    for r in 0..full_rows {
+                        let off = r * out_stride;
+                        out_chunk[off..off + row_bytes].fill(0);
+                    }
+                }
+            }
+            if full_rows < height {
+                let last_row = top + full_rows;
+                let start_off = last_row * self.stride + left;
+                let planar = yuvutils_rs::YuvPlanarImage {
+                    y_plane: &self.y[start_off..],
+                    y_stride: plane_stride_u32,
+                    u_plane: &self.u[start_off..],
+                    u_stride: plane_stride_u32,
+                    v_plane: &self.v[start_off..],
+                    v_stride: plane_stride_u32,
+                    width: row_width_u32,
+                    height: 1,
+                };
+                let last_off = full_rows * out_stride;
+                let out_last = &mut out_slice[last_off..last_off + row_bytes];
+                let res = if bgra {
+                    yuvutils_rs::yuv444_to_bgra(
+                        &planar,
+                        out_last,
+                        row_width_u32.saturating_mul(4),
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                } else {
+                    yuvutils_rs::yuv444_to_rgba(
+                        &planar,
+                        out_last,
+                        row_width_u32.saturating_mul(4),
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                };
+                if res.is_err() {
+                    out_last.fill(0);
+                }
+            }
+            return true;
         }
 
         const STACK_STRIPE_BYTES: usize = 16 * 1024;
@@ -317,7 +412,6 @@ impl Yuv444Frame {
         while row_start < bottom {
             let chunk_rows = (bottom - row_start).min(stripe_rows);
             let chunk_plane_bytes = chunk_rows * width;
-            let chunk_bytes = chunk_rows * row_bytes;
 
             for r in 0..chunk_rows {
                 let row = row_start + r;
@@ -349,47 +443,90 @@ impl Yuv444Frame {
                 }
             }
 
-            let y_start_off = row_start * self.stride + left;
-            let planar = yuvutils_rs::YuvPlanarImage {
-                y_plane: &self.y[y_start_off..],
-                y_stride: plane_stride_u32,
-                u_plane: &u_stripe_buf[..chunk_plane_bytes],
-                u_stride: row_width_u32,
-                v_plane: &v_stripe_buf[..chunk_plane_bytes],
-                v_stride: row_width_u32,
-                width: row_width_u32,
-                height: u32::try_from(chunk_rows).unwrap_or(u32::MAX),
-            };
-            let out_chunk = &mut out_slice[out_offset..out_offset + chunk_bytes];
-            let res = if bgra {
-                yuvutils_rs::yuv444_to_bgra(
-                    &planar,
-                    out_chunk,
-                    row_stride,
-                    yuvutils_rs::YuvRange::Full,
-                    yuvutils_rs::YuvStandardMatrix::Bt709,
-                )
+            let full_rows = if out_slice.len() >= out_offset + chunk_rows * out_stride {
+                chunk_rows
             } else {
-                yuvutils_rs::yuv444_to_rgba(
-                    &planar,
-                    out_chunk,
-                    row_stride,
-                    yuvutils_rs::YuvRange::Full,
-                    yuvutils_rs::YuvStandardMatrix::Bt709,
-                )
+                chunk_rows - 1
             };
-            if res.is_err() {
-                out_chunk.fill(0);
+            if full_rows > 0 {
+                let y_start_off = row_start * self.stride + left;
+                let planar = yuvutils_rs::YuvPlanarImage {
+                    y_plane: &self.y[y_start_off..],
+                    y_stride: plane_stride_u32,
+                    u_plane: &u_stripe_buf[..full_rows * width],
+                    u_stride: row_width_u32,
+                    v_plane: &v_stripe_buf[..full_rows * width],
+                    v_stride: row_width_u32,
+                    width: row_width_u32,
+                    height: u32::try_from(full_rows).unwrap_or(u32::MAX),
+                };
+                let out_chunk = &mut out_slice[out_offset..out_offset + full_rows * out_stride];
+                let res = if bgra {
+                    yuvutils_rs::yuv444_to_bgra(
+                        &planar,
+                        out_chunk,
+                        out_stride_u32,
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                } else {
+                    yuvutils_rs::yuv444_to_rgba(
+                        &planar,
+                        out_chunk,
+                        out_stride_u32,
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                };
+                if res.is_err() {
+                    for r in 0..full_rows {
+                        let off = r * out_stride;
+                        out_chunk[off..off + row_bytes].fill(0);
+                    }
+                }
             }
+            if full_rows < chunk_rows {
+                let y_start_off = (row_start + full_rows) * self.stride + left;
+                let uv_off = full_rows * width;
+                let planar = yuvutils_rs::YuvPlanarImage {
+                    y_plane: &self.y[y_start_off..],
+                    y_stride: plane_stride_u32,
+                    u_plane: &u_stripe_buf[uv_off..uv_off + width],
+                    u_stride: row_width_u32,
+                    v_plane: &v_stripe_buf[uv_off..uv_off + width],
+                    v_stride: row_width_u32,
+                    width: row_width_u32,
+                    height: 1,
+                };
+                let last_off = out_offset + full_rows * out_stride;
+                let out_last = &mut out_slice[last_off..last_off + row_bytes];
+                let res = if bgra {
+                    yuvutils_rs::yuv444_to_bgra(
+                        &planar,
+                        out_last,
+                        row_width_u32.saturating_mul(4),
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                } else {
+                    yuvutils_rs::yuv444_to_rgba(
+                        &planar,
+                        out_last,
+                        row_width_u32.saturating_mul(4),
+                        yuvutils_rs::YuvRange::Full,
+                        yuvutils_rs::YuvStandardMatrix::Bt709,
+                    )
+                };
+                if res.is_err() {
+                    out_last.fill(0);
+                }
+            }
+            let _ = chunk_plane_bytes;
 
             row_start += chunk_rows;
-            out_offset += chunk_bytes;
+            out_offset += chunk_rows * out_stride;
         }
-
-        // SAFETY: All `needed` bytes of `out_slice` were initialized in the loop above.
-        unsafe {
-            out_buf.set_len(needed);
-        }
+        true
     }
 
     /// Splits the picture into its main and auxiliary views.
@@ -466,7 +603,7 @@ impl Yuv444Frame {
         Ok((main, aux))
     }
 
-    fn apply_auxiliary_v1(&mut self, view: &Yuv420Frame, area: &Area) {
+    fn apply_auxiliary_v1(&mut self, view: &Yuv420View<'_>, area: &Area) {
         for row in area.top..area.bottom {
             let line = row * self.stride;
             if row % 2 == 1 {
@@ -498,7 +635,7 @@ impl Yuv444Frame {
         }
     }
 
-    fn apply_auxiliary_v2(&mut self, view: &Yuv420Frame, area: &Area) {
+    fn apply_auxiliary_v2(&mut self, view: &Yuv420View<'_>, area: &Area) {
         let half_width = v2_view_width(view) / 2;
         let quarter_width = half_width / 2;
         for row in area.top..area.bottom {
@@ -585,7 +722,7 @@ struct Area {
 // views with this same width, so they cannot catch a server using another one (FreeRDP rounds the
 // surface width to 32 instead). A wrong width shows as wrong colors on surfaces whose width is an
 // odd number of macroblocks; check such a surface against a Windows server when changing this.
-fn v2_view_width(view: &Yuv420Frame) -> usize {
+fn v2_view_width(view: &Yuv420View<'_>) -> usize {
     usize::from(view.width()).next_multiple_of(MACROBLOCK)
 }
 
@@ -851,5 +988,47 @@ mod tests {
 
         assert_eq!(fast.to_bgra(&rect), slow.to_bgra(&rect));
         assert_eq!(fast.to_rgba(&rect), slow.to_rgba(&rect));
+    }
+
+    #[test]
+    fn to_bgra_into_strided_writes_subrect_in_full_dib_layout() {
+        let mut frame = Yuv444Frame::new(64, 32);
+        frame.has_auxiliary = true;
+        for (i, y) in frame.y.iter_mut().enumerate() {
+            *y = ((i * 13 + 5) & 0xFF) as u8;
+        }
+        for (i, u) in frame.u.iter_mut().enumerate() {
+            *u = ((i * 23 + 17) & 0xFF) as u8;
+        }
+        for (i, v) in frame.v.iter_mut().enumerate() {
+            *v = ((i * 37 + 41) & 0xFF) as u8;
+        }
+        let rect = ExclusiveRectangle {
+            left: 10,
+            top: 6,
+            right: 50,
+            bottom: 24,
+        };
+        let expected = frame.to_bgra(&rect);
+        let dib_w = 64usize;
+        let dib_h = 32usize;
+        let dib_stride = dib_w * 4;
+        let mut dib = vec![0xAAu8; dib_stride * dib_h];
+        let start_off = usize::from(rect.top) * dib_stride + usize::from(rect.left) * 4;
+        assert!(frame.to_bgra_into_strided(&rect, &mut dib[start_off..], dib_stride));
+
+        let patch_w = usize::from(rect.right - rect.left);
+        let patch_h = usize::from(rect.bottom - rect.top);
+        let patch_row_bytes = patch_w * 4;
+        for r in 0..patch_h {
+            let dib_off = (usize::from(rect.top) + r) * dib_stride + usize::from(rect.left) * 4;
+            let exp_off = r * patch_row_bytes;
+            assert_eq!(
+                &dib[dib_off..dib_off + patch_row_bytes],
+                &expected[exp_off..exp_off + patch_row_bytes]
+            );
+        }
+        // Outside rect remains untouched
+        assert!(dib[0..usize::from(rect.top) * dib_stride].iter().all(|&b| b == 0xAA));
     }
 }

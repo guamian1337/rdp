@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::{ActiveRenderBackend, D3d11DeviceHandle};
 use crate::presenter::InputEvent;
-use crate::surface::FrameSurface;
+use crate::surface::{FrameSurface, SharedDibBuffer};
 
 /// Connection and codec settings for an RDP session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +133,7 @@ pub enum RdpCommand {
     SendCtrlAltDel,
     /// Shares (or clears) the presenter's `ID3D11Device` for zero-copy D3D11VA decoding.
     AttachD3d11Device(Option<D3d11DeviceHandle>),
+    AttachSharedDib(Option<Arc<Mutex<SharedDibBuffer>>>),
 }
 
 /// Server-side hardware pointer update emitted by `rdp-client`.

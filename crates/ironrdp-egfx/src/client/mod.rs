@@ -445,6 +445,20 @@ pub trait GraphicsPipelineHandler: Send {
         false
     }
 
+    /// Optional fast path allowing the handler to convert AVC444 `frame` regions directly into
+    /// a destination buffer (such as a shared CPU DIB), returning `true` to skip allocating
+    /// intermediate BGRA patch vectors.
+    fn write_bgra_patches_direct(
+        &mut self,
+        _surface_id: u16,
+        _output_w: u32,
+        _output_h: u32,
+        _frame: &Yuv444Frame,
+        _rects: &[ExclusiveRectangle],
+    ) -> bool {
+        false
+    }
+
     /// Returns `true` if this handler wants direct BGRA patches via [`Self::on_bgra_patches`].
     fn wants_bgra_patches(&self) -> bool {
         false
@@ -1997,10 +2011,7 @@ impl GraphicsPipelineClient {
                 };
                 let aux_frame = match auxiliary {
                     Some(data) => match decoder.decode_gpu(data) {
-                        Some(Ok(frame)) => {
-                            fed_gpu = true;
-                            Some(frame)
-                        }
+                        Some(Ok(frame)) => Some(frame),
                         Some(Err(e)) => return Err(pdu_other_err!("H.264 decode", source: e)),
                         None => {
                             return Ok(if fed_gpu {
@@ -2036,6 +2047,113 @@ impl GraphicsPipelineClient {
                     return Ok(());
                 }
             }
+        }
+
+        // Zero-copy CPU AVC444 path: decode FFmpeg YUV420P directly into the surface's Yuv444Frame
+        // without copying planes into intermediate `Yuv420Frame` buffers.
+        let (width, height) = self
+            .surfaces
+            .get(&surface_id)
+            .map(|surface| (surface.width, surface.height))
+            .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface1"))?;
+        let layout = if views.codec_id == Codec1Type::Avc444 {
+            Avc444Layout::V1
+        } else {
+            Avc444Layout::V2
+        };
+
+        let main_rects = views.main.as_deref();
+        let aux_rects = views.auxiliary.as_deref();
+        if main.is_none() && !self.avc444_frames.contains_key(&surface_id) {
+            return Err(pdu_other_err!("AVC444 chroma without a luma picture"));
+        }
+
+        let mut frame_entry = match self.avc444_frames.remove(&surface_id) {
+            Some(existing) => existing,
+            None => {
+                if !self
+                    .compositor
+                    .reserve_for_surface(surface_id, Yuv444Frame::allocation_size(width, height))
+                {
+                    return Err(pdu_other_err!("AVC444 picture exceeds the compositor budget"));
+                }
+                Yuv444Frame::new(width, height)
+            }
+        };
+
+        let mut used_zero_copy = false;
+        let mut zero_copy_err: Option<ironrdp_pdu::PduError> = None;
+        let mut main_dims: Option<(u16, u16)> = None;
+        let mut aux_dims: Option<(u16, u16)> = None;
+        {
+            let decoder_res = self.surface_h264_decoder(surface_id);
+            match decoder_res {
+                Err(e) => {
+                    self.avc444_frames.insert(surface_id, frame_entry);
+                    return Err(e);
+                }
+                Ok(None) => {
+                    self.avc444_frames.insert(surface_id, frame_entry);
+                    return Err(pdu_other_err!("no H.264 decoder for AVC444"));
+                }
+                Ok(Some(decoder)) => {
+                    if let Some(data) = main {
+                        match decoder.decode_yuv420_with(data, &mut |view| {
+                            main_dims = Some((view.width(), view.height()));
+                            if let Some(rects) = main_rects {
+                                frame_entry.apply_main_view(*view, rects);
+                            }
+                        }) {
+                            Ok(true) => used_zero_copy = true,
+                            Ok(false) => {}
+                            Err(e) => {
+                                zero_copy_err = Some(pdu_other_err!("H.264 decode", source: e));
+                                used_zero_copy = true;
+                            }
+                        }
+                    }
+                    if zero_copy_err.is_none() && (used_zero_copy || main.is_none()) {
+                        if let Some(data) = auxiliary {
+                            match decoder.decode_yuv420_with(data, &mut |view| {
+                                aux_dims = Some((view.width(), view.height()));
+                                if let Some(rects) = aux_rects {
+                                    frame_entry.apply_auxiliary_view(layout, *view, rects);
+                                }
+                            }) {
+                                Ok(true) => used_zero_copy = true,
+                                Ok(false) => {
+                                    if main.is_some() {
+                                        zero_copy_err = Some(pdu_other_err!(
+                                            "AVC444 auxiliary decoder did not support decode_yuv420_with"
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    zero_copy_err = Some(pdu_other_err!("H.264 decode", source: e));
+                                    used_zero_copy = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.avc444_frames.insert(surface_id, frame_entry);
+        if let Some(err) = zero_copy_err {
+            return Err(err);
+        }
+        if used_zero_copy {
+            if let (Some(m), Some(a)) = (main_dims, aux_dims)
+                && m != a
+            {
+                return Err(pdu_other_err!("AVC444 views differ in size"));
+            }
+            return self.paint_combined_avc444(
+                surface_id,
+                views,
+                main.is_some(),
+                auxiliary.is_some(),
+            );
         }
 
         // Taken before the decoder borrows `self`, and put back once the views are applied.
@@ -2174,7 +2292,7 @@ impl GraphicsPipelineClient {
         } else {
             Avc444Layout::V2
         };
-        let (width, height, is_mapped_origin) = self
+        let (width, height, _is_mapped_origin) = self
             .surfaces
             .get(&surface_id)
             .map(|surface| {
@@ -2222,12 +2340,39 @@ impl GraphicsPipelineClient {
         if let Some((rectangles, view)) = auxiliary {
             frame.apply_auxiliary_view(layout, view, rectangles);
         }
+        self.paint_combined_avc444(surface_id, views, main.is_some(), auxiliary.is_some())
+    }
+
+    fn paint_combined_avc444(
+        &mut self,
+        surface_id: u16,
+        views: &Avc444Views,
+        has_main: bool,
+        has_aux: bool,
+    ) -> PduResult<()> {
+        let codec_id = views.codec_id;
+        let (width, height, is_mapped_origin) = self
+            .surfaces
+            .get(&surface_id)
+            .map(|surface| {
+                (
+                    surface.width,
+                    surface.height,
+                    surface.is_mapped && surface.output_origin_x == 0 && surface.output_origin_y == 0,
+                )
+            })
+            .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface1"))?;
+        let Some(frame) = self.avc444_frames.get(&surface_id) else {
+            return Err(pdu_other_err!("AVC444 frame missing"));
+        };
         let mut painted = BTreeSet::new();
         let mut clipped_rects = Vec::new();
-        for rect in main
+        let main_iter = has_main.then_some(views.main.as_deref()).flatten();
+        let aux_iter = has_aux.then_some(views.auxiliary.as_deref()).flatten();
+        for rect in main_iter
             .into_iter()
-            .chain(auxiliary)
-            .flat_map(|(rectangles, _)| rectangles.iter())
+            .chain(aux_iter)
+            .flat_map(|rectangles| rectangles.iter())
         {
             let clipped = ExclusiveRectangle {
                 left: rect.left,
@@ -2244,6 +2389,20 @@ impl GraphicsPipelineClient {
         }
 
         let (out_w, out_h) = self.compositor.output_dimensions();
+        if is_mapped_origin
+            && out_w > 0
+            && out_h > 0
+            && !clipped_rects.is_empty()
+            && self.handler.write_bgra_patches_direct(
+                surface_id,
+                u32::from(out_w),
+                u32::from(out_h),
+                frame,
+                &clipped_rects,
+            )
+        {
+            return Ok(());
+        }
         if is_mapped_origin
             && out_w > 0
             && out_h > 0

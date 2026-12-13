@@ -315,6 +315,66 @@ pub enum FrameSurface {
         main: Option<(D3d11TextureHandle, u32, u32, u32, Vec<DirtyRect>)>,
         aux: Option<(D3d11TextureHandle, u32, u32, u32, Vec<DirtyRect>)>,
     },
+
+    /// Zero-copy CPU notification indicating that `rdp-client` wrote BGRA pixels directly
+    /// into the shared `CreateDIBSection` backing for the listed dirty rectangles.
+    DibDirty {
+        width: u32,
+        height: u32,
+        dirty_rects: Vec<DirtyRect>,
+    },
+}
+
+/// Thread-safe descriptor for a `CreateDIBSection` pixel buffer shared between `CpuPresenter`
+/// (which owns the GDI `HBITMAP`/`HDC` on the render thread) and `ClientEgfxHandler` (which
+/// writes decoded BGRA pixels directly into the DIB without intermediate `patch_buf` copies).
+#[derive(Debug, Default)]
+pub struct SharedDibBuffer {
+    ptr: usize,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+impl SharedDibBuffer {
+    #[inline]
+    pub fn set(&mut self, ptr: *mut u8, byte_len: usize, width: u32, height: u32, stride: usize) {
+        self.ptr = ptr as usize;
+        self.byte_len = byte_len;
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.ptr = 0;
+        self.byte_len = 0;
+        self.width = 0;
+        self.height = 0;
+        self.stride = 0;
+    }
+
+    #[inline]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if self.ptr == 0 || self.byte_len == 0 {
+            return None;
+        }
+        // SAFETY: `CpuPresenter` updates/clears this descriptor under the same `Mutex` before
+        // destroying or reallocating the underlying `CreateDIBSection` bitmap.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.byte_len) })
+    }
 }
 
 impl FrameSurface {
@@ -325,14 +385,17 @@ impl FrameSurface {
             | Self::BgraPatches { width, height, .. }
             | Self::Nv12 { width, height, .. }
             | Self::D3d11Texture { width, height, .. }
-            | Self::D3d11Avc444 { width, height, .. } => (*width, *height),
+            | Self::D3d11Avc444 { width, height, .. }
+            | Self::DibDirty { width, height, .. } => (*width, *height),
         }
     }
 
     #[inline]
     pub const fn kind(&self) -> FrameSurfaceKind {
         match self {
-            Self::BgraDirty { .. } | Self::BgraPatches { .. } => FrameSurfaceKind::BgraDirty,
+            Self::BgraDirty { .. } | Self::BgraPatches { .. } | Self::DibDirty { .. } => {
+                FrameSurfaceKind::BgraDirty
+            }
             Self::Nv12 { .. } => FrameSurfaceKind::Nv12,
             Self::D3d11Texture { .. } | Self::D3d11Avc444 { .. } => FrameSurfaceKind::D3d11Texture,
         }

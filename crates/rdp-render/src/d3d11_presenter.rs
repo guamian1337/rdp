@@ -1635,6 +1635,8 @@ float4 ps_avc444_display(VSOut inp) : SV_Target {
                     self.present_avc444_display(*width, *height, scale_mode, Some(&all_dirty))?;
                     Ok(all_dirty.len().max(1))
                 }
+
+                FrameSurface::DibDirty { .. } => Ok(0),
             }
         }
     }

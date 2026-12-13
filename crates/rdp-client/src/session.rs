@@ -1,6 +1,6 @@
 //! Async IronRDP session lifecycle: TCP -> X.224 -> TLS -> CredSSP/NLA -> ActiveStage (EGFX + DisplayControl + FastPath).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::{
@@ -24,7 +24,7 @@ use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, single_sequenc
 use rdp_core::{
     ActiveRenderBackend, BgraPatch, CoreError, CoreResult, D3d11DeviceHandle, DirtyRect,
     FrameBytes, FrameSurface, InputEvent, PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig,
-    SessionMetrics, SessionState, VideoDecoderHook,
+    SessionMetrics, SessionState, SharedDibBuffer, VideoDecoderHook,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -32,7 +32,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::decoder::D3d11VaDecoderHook;
 use crate::egfx::{
-    EgfxState, build_egfx_client_with_gpu, create_egfx_decoder_and_factory,
+    EgfxState, build_egfx_client_with_dib, create_egfx_decoder_and_factory,
     damage_regions_to_dirty_rects,
 };
 use crate::input::InputTranslator;
@@ -153,6 +153,7 @@ pub async fn run_client_loop_with_cancel(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut attached_device: Option<D3d11DeviceHandle> = None;
+    let mut attached_dib: Option<Arc<Mutex<SharedDibBuffer>>> = None;
 
     loop {
         let maybe_cmd = tokio::select! {
@@ -171,6 +172,9 @@ pub async fn run_client_loop_with_cancel(
             RdpCommand::AttachD3d11Device(handle) => {
                 attached_device = handle;
             }
+            RdpCommand::AttachSharedDib(dib) => {
+                attached_dib = dib;
+            }
             RdpCommand::Connect(config) => {
                 let result = tokio::select! {
                     biased;
@@ -183,6 +187,7 @@ pub async fn run_client_loop_with_cancel(
                         &mut cmd_rx,
                         &event_tx,
                         &mut attached_device,
+                        &mut attached_dib,
                     ) => res,
                 };
 
@@ -220,6 +225,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 async fn run_with_disconnect_abort<F, T>(
     cmd_rx: &mut mpsc::UnboundedReceiver<RdpCommand>,
     attached_device: &mut Option<D3d11DeviceHandle>,
+    attached_dib: &mut Option<Arc<Mutex<SharedDibBuffer>>>,
     fut: F,
 ) -> CoreResult<Option<T>>
 where
@@ -238,6 +244,9 @@ where
                     Some(RdpCommand::AttachD3d11Device(handle)) => {
                         *attached_device = handle;
                     }
+                    Some(RdpCommand::AttachSharedDib(dib)) => {
+                        *attached_dib = dib;
+                    }
                     Some(_) => {}
                 }
             }
@@ -251,6 +260,7 @@ async fn run_single_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<RdpCommand>,
     event_tx: &crossbeam_channel::Sender<RdpEvent>,
     attached_device: &mut Option<D3d11DeviceHandle>,
+    attached_dib: &mut Option<Arc<Mutex<SharedDibBuffer>>>,
 ) -> CoreResult<()> {
     validate_config(&config)?;
 
@@ -269,8 +279,9 @@ async fn run_single_session(
     };
     egfx_state.set_gpu_zero_copy(d3d11_for_egfx.is_some());
     let egfx_event_tx = Some(event_tx.clone());
+    let dib_for_egfx = attached_dib.clone();
 
-    let Some((mut framed, connection_result)) = run_with_disconnect_abort(cmd_rx, attached_device, async {
+    let Some((mut framed, connection_result)) = run_with_disconnect_abort(cmd_rx, attached_device, attached_dib, async {
         let tcp_stream = TcpStream::connect(&addr)
             .await
             .map_err(|e| CoreError::Session(format!("TCP connect to {addr} failed: {e}")))?;
@@ -281,11 +292,14 @@ async fn run_single_session(
 
         let mut drdynvc = DrdynvcClient::new();
         if config.enable_egfx {
-            drdynvc = drdynvc.with_dynamic_channel(build_egfx_client_with_gpu(
+            let avc420_only = std::env::var_os("RDP_AVC420_ONLY").is_some_and(|v| v == "1");
+            drdynvc = drdynvc.with_dynamic_channel(build_egfx_client_with_dib(
                 egfx_state_for_connect,
                 true,
                 d3d11_for_egfx,
                 egfx_event_tx,
+                avc420_only,
+                dib_for_egfx,
             ));
         }
         drdynvc = drdynvc.with_dynamic_channel(DisplayControlClient::new(|caps| {
@@ -464,6 +478,7 @@ async fn run_single_session(
                             let Some(reactivated) = run_with_disconnect_abort(
                                 cmd_rx,
                                 attached_device,
+                                attached_dib,
                                 run_reactivation(&mut framed, &activation_factory),
                             )
                             .await?
@@ -635,6 +650,9 @@ async fn run_single_session(
                                 resize_timer_active = true;
                             }
                         }
+                    }
+                    RdpCommand::AttachSharedDib(dib) => {
+                        *attached_dib = dib;
                     }
                     RdpCommand::AttachD3d11Device(handle) => {
                         *attached_device = handle.clone();
