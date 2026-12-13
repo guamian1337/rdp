@@ -339,20 +339,39 @@ impl CpuPresenter {
                     }
                     let dx = r.x.saturating_sub(patch.rect.x) as usize;
                     let dy = r.y.saturating_sub(patch.rect.y) as usize;
-                    for row_idx in 0..r.height {
-                        let src_off = (dy + row_idx as usize) * stride_usize + dx * 4;
-                        let dst_off = ((r.y + row_idx) as usize) * row_bytes + (r.x as usize) * 4;
-                        if src_off + copy_bytes > patch.data.len() {
+                    if r.x == 0
+                        && r.width == *width
+                        && stride_usize == row_bytes
+                        && dx == 0
+                        && dy == 0
+                    {
+                        let total_bytes = (r.height as usize) * row_bytes;
+                        let dst_off = (r.y as usize) * row_bytes;
+                        if total_bytes > patch.data.len() {
                             return Err(CoreError::InvalidArgument(format!(
-                                "BgraPatch buffer too small at row {}: need {}, have {}",
-                                r.y + row_idx,
-                                src_off + copy_bytes,
+                                "BgraPatch buffer too small: need {total_bytes}, have {}",
                                 patch.data.len()
                             )));
                         }
                         let fb = self.framebuffer_mut();
-                        fb[dst_off..dst_off + copy_bytes]
-                            .copy_from_slice(&patch.data[src_off..src_off + copy_bytes]);
+                        fb[dst_off..dst_off + total_bytes]
+                            .copy_from_slice(&patch.data[..total_bytes]);
+                    } else {
+                        for row_idx in 0..r.height {
+                            let src_off = (dy + row_idx as usize) * stride_usize + dx * 4;
+                            let dst_off = ((r.y + row_idx) as usize) * row_bytes + (r.x as usize) * 4;
+                            if src_off + copy_bytes > patch.data.len() {
+                                return Err(CoreError::InvalidArgument(format!(
+                                    "BgraPatch buffer too small at row {}: need {}, have {}",
+                                    r.y + row_idx,
+                                    src_off + copy_bytes,
+                                    patch.data.len()
+                                )));
+                            }
+                            let fb = self.framebuffer_mut();
+                            fb[dst_off..dst_off + copy_bytes]
+                                .copy_from_slice(&patch.data[src_off..src_off + copy_bytes]);
+                        }
                     }
                     updated.push(r);
                 }
@@ -418,6 +437,7 @@ impl CpuPresenter {
         }
 
         if total_dirty > 0 {
+            coalesce_dirty_rects(&mut accumulated, self.fb_width, self.fb_height);
             self.last_dirty_rects = accumulated;
         } else {
             self.last_dirty_rects.clear();
@@ -582,33 +602,49 @@ impl CpuPresenter {
         let src_img = ImageRef::new(self.fb_width, self.fb_height, src_dib.as_slice(), PixelType::U8x4)
             .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize src: {e}")))?;
 
-        let scratch_len = (tw as usize) * (th as usize) * 4;
-        if self.scale_scratch.len() < scratch_len {
-            self.scale_scratch.resize(scratch_len, 0xFF);
-        }
-        let mut dst_img =
-            Image::from_slice_u8(tw, th, &mut self.scale_scratch[..scratch_len], PixelType::U8x4)
-                .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize dst: {e}")))?;
-
         let opts = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
             .use_alpha(false)
             .crop(sx0 as f64, sy0 as f64, sw as f64, sh as f64);
-        self.resizer
-            .resize(&src_img, &mut dst_img, &opts)
-            .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize: {e}")))?;
 
-        let Some(scaled_dib) = &mut self.scaled_dib else {
-            return Ok(());
-        };
-        let dst_slice = scaled_dib.as_mut_slice();
-        let dst_stride = (dst_w as usize) * 4;
-        let row_bytes = (tw as usize) * 4;
-        for row in 0..th as usize {
-            let s_off = row * row_bytes;
-            let d_off = (ty0 as usize + row) * dst_stride + (tx0 as usize) * 4;
-            dst_slice[d_off..d_off + row_bytes]
-                .copy_from_slice(&self.scale_scratch[s_off..s_off + row_bytes]);
+        if tw == dst_w && tx0 == 0 {
+            let Some(scaled_dib) = &mut self.scaled_dib else {
+                return Ok(());
+            };
+            let dst_stride = (dst_w as usize) * 4;
+            let start_off = (ty0 as usize) * dst_stride;
+            let end_off = start_off + (th as usize) * dst_stride;
+            let dst_slice = &mut scaled_dib.as_mut_slice()[start_off..end_off];
+            let mut dst_img = Image::from_slice_u8(tw, th, dst_slice, PixelType::U8x4)
+                .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize dst: {e}")))?;
+            self.resizer
+                .resize(&src_img, &mut dst_img, &opts)
+                .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize: {e}")))?;
+        } else {
+            let scratch_len = (tw as usize) * (th as usize) * 4;
+            if self.scale_scratch.len() < scratch_len {
+                self.scale_scratch.resize(scratch_len, 0xFF);
+            }
+            let mut dst_img =
+                Image::from_slice_u8(tw, th, &mut self.scale_scratch[..scratch_len], PixelType::U8x4)
+                    .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize dst: {e}")))?;
+
+            self.resizer
+                .resize(&src_img, &mut dst_img, &opts)
+                .map_err(|e| CoreError::RenderBackend(format!("fast_image_resize: {e}")))?;
+
+            let Some(scaled_dib) = &mut self.scaled_dib else {
+                return Ok(());
+            };
+            let dst_slice = scaled_dib.as_mut_slice();
+            let dst_stride = (dst_w as usize) * 4;
+            let row_bytes = (tw as usize) * 4;
+            for row in 0..th as usize {
+                let s_off = row * row_bytes;
+                let d_off = (ty0 as usize + row) * dst_stride + (tx0 as usize) * 4;
+                dst_slice[d_off..d_off + row_bytes]
+                    .copy_from_slice(&self.scale_scratch[s_off..s_off + row_bytes]);
+            }
         }
         let _ = dst_h;
         Ok(())
@@ -925,5 +961,106 @@ impl CpuPresenter {
             let _ = GdiFlush();
         }
         res.map(|()| dirty_count)
+    }
+}
+
+/// Merges overlapping dirty rectangles and collapses to full-frame when dirty area exceeds 60%
+/// or too many disjoint fragments accumulate.
+fn coalesce_dirty_rects(rects: &mut Vec<DirtyRect>, fb_width: u32, fb_height: u32) {
+    rects.retain(|r| !r.is_empty());
+    if rects.is_empty() || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+
+    if rects.len() <= 32 {
+        let mut merged = true;
+        while merged && rects.len() > 1 {
+            merged = false;
+            'outer: for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    if rects_overlap(rects[i], rects[j]) {
+                        rects[i] = rects_union(rects[i], rects[j]);
+                        rects.swap_remove(j);
+                        merged = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    let total_screen = u64::from(fb_width) * u64::from(fb_height);
+    let dirty_area: u64 = rects
+        .iter()
+        .map(|r| u64::from(r.width) * u64::from(r.height))
+        .sum();
+    if rects.len() > 32 || dirty_area.saturating_mul(100) > total_screen.saturating_mul(60) {
+        rects.clear();
+        rects.push(DirtyRect::full(fb_width, fb_height));
+    }
+}
+
+#[inline]
+fn rects_overlap(a: DirtyRect, b: DirtyRect) -> bool {
+    let a_r = a.x.saturating_add(a.width);
+    let a_b = a.y.saturating_add(a.height);
+    let b_r = b.x.saturating_add(b.width);
+    let b_b = b.y.saturating_add(b.height);
+    a.x < b_r && b.x < a_r && a.y < b_b && b.y < a_b
+}
+
+#[inline]
+fn rects_union(a: DirtyRect, b: DirtyRect) -> DirtyRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let bottom = a.y.saturating_add(a.height).max(b.y.saturating_add(b.height));
+    DirtyRect::new(x, y, right - x, bottom - y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdp_core::{BgraPatch, FrameBytes};
+
+    #[test]
+    fn coalesce_dirty_rects_merges_overlapping_and_collapses_over_60_percent() {
+        let mut rects = vec![
+            DirtyRect::new(0, 0, 50, 50),
+            DirtyRect::new(25, 25, 50, 50),
+            DirtyRect::new(150, 150, 20, 20),
+        ];
+        coalesce_dirty_rects(&mut rects, 200, 200);
+        assert_eq!(rects.len(), 2);
+        assert!(rects.contains(&DirtyRect::new(0, 0, 75, 75)));
+        assert!(rects.contains(&DirtyRect::new(150, 150, 20, 20)));
+
+        // > 60% of 100x100 (= 6000) -> full frame
+        let mut large = vec![DirtyRect::new(0, 0, 100, 61)];
+        coalesce_dirty_rects(&mut large, 100, 100);
+        assert_eq!(large, vec![DirtyRect::full(100, 100)]);
+    }
+
+    #[test]
+    fn full_width_bgra_patch_uses_bulk_copy_accurately() {
+        let mut presenter = CpuPresenter::new();
+        let w = 16u32;
+        let h = 8u32;
+        let band = vec![0xABu8; (w * 4 * 4) as usize];
+        let surface = FrameSurface::BgraPatches {
+            width: w,
+            height: h,
+            patches: vec![BgraPatch {
+                rect: DirtyRect::new(0, 2, w, 4),
+                stride: w * 4,
+                data: FrameBytes::from(band.clone()),
+            }],
+        };
+        let updated = presenter.update_framebuffer(&surface).unwrap();
+        assert_eq!(updated, 1);
+        let fb = presenter.framebuffer();
+        let row_bytes = (w * 4) as usize;
+        assert_eq!(&fb[2 * row_bytes..6 * row_bytes], &band[..]);
+        assert!(fb[0..2 * row_bytes].iter().all(|&b| b == 0));
     }
 }

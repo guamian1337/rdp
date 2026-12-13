@@ -53,6 +53,9 @@ pub struct Yuv444Frame {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    /// Tracks whether an auxiliary view (or `from_rgba`) populated distinct 2x2 chroma samples.
+    /// When `false`, every 2x2 chroma block is uniform so `reverse_filter` is an identity no-op.
+    has_auxiliary: bool,
 }
 
 impl Yuv444Frame {
@@ -69,6 +72,7 @@ impl Yuv444Frame {
             y: vec![0; size],
             u: vec![128; size],
             v: vec![128; size],
+            has_auxiliary: false,
         }
     }
 
@@ -107,6 +111,7 @@ impl Yuv444Frame {
                 frame.v[at] = average(frame.v[at], frame.v[at + 1], frame.v[below], frame.v[below + 1]);
             }
         }
+        frame.has_auxiliary = true;
         Some(frame)
     }
 
@@ -160,13 +165,21 @@ impl Yuv444Frame {
                 if luma_rows.contains(&row) && luma_left < luma_right {
                     self.y[line + luma_left..line + luma_right].copy_from_slice(&luma[luma_left..luma_right]);
                 }
-                let u_dst = &mut self.u[line + area.left..line + right];
-                let u_src = &u[area.left / 2..];
-                upsample_2x_row(u_src, u_dst);
+                if row > area.top && row % 2 == 1 {
+                    let prev_line = (row - 1) * self.stride;
+                    self.u
+                        .copy_within(prev_line + area.left..prev_line + right, line + area.left);
+                    self.v
+                        .copy_within(prev_line + area.left..prev_line + right, line + area.left);
+                } else {
+                    let u_dst = &mut self.u[line + area.left..line + right];
+                    let u_src = &u[area.left / 2..];
+                    upsample_2x_row(u_src, u_dst);
 
-                let v_dst = &mut self.v[line + area.left..line + right];
-                let v_src = &v[area.left / 2..];
-                upsample_2x_row(v_src, v_dst);
+                    let v_dst = &mut self.v[line + area.left..line + right];
+                    let v_src = &v[area.left / 2..];
+                    upsample_2x_row(v_src, v_dst);
+                }
             }
         }
     }
@@ -175,6 +188,7 @@ impl Yuv444Frame {
     ///
     /// The luma and subsampled chroma are the ones the main views left there.
     pub fn apply_auxiliary_view(&mut self, layout: Avc444Layout, view: &Yuv420Frame, rects: &[ExclusiveRectangle]) {
+        self.has_auxiliary = true;
         for rect in rects {
             let Some(area) = self.chroma_block_area(rect) else {
                 continue;
@@ -226,41 +240,77 @@ impl Yuv444Frame {
         out_buf.clear();
         out_buf.reserve(needed);
 
-        const STACK_STRIPE_BYTES: usize = 64 * 1024;
-        let stripe_rows = (STACK_STRIPE_BYTES / width).clamp(1, 32).min(height);
-        let stripe_plane_bytes = width * stripe_rows;
-
-        let mut y_stack = [0u8; STACK_STRIPE_BYTES];
-        let mut u_stack = [0u8; STACK_STRIPE_BYTES];
-        let mut v_stack = [0u8; STACK_STRIPE_BYTES];
-        let mut y_heap = Vec::new();
-        let mut u_heap = Vec::new();
-        let mut v_heap = Vec::new();
-        let (y_stripe_buf, u_stripe_buf, v_stripe_buf): (&mut [u8], &mut [u8], &mut [u8]) =
-            if stripe_plane_bytes <= STACK_STRIPE_BYTES {
-                (
-                    &mut y_stack[..stripe_plane_bytes],
-                    &mut u_stack[..stripe_plane_bytes],
-                    &mut v_stack[..stripe_plane_bytes],
-                )
-            } else {
-                y_heap.resize(stripe_plane_bytes, 0);
-                u_heap.resize(stripe_plane_bytes, 0);
-                v_heap.resize(stripe_plane_bytes, 0);
-                (&mut y_heap[..], &mut u_heap[..], &mut v_heap[..])
-            };
-
         let row_width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
         let row_stride = row_width_u32.saturating_mul(4);
+        let plane_stride_u32 = u32::try_from(self.stride).unwrap_or(u32::MAX);
         let row_bytes = width * 4;
 
         // SAFETY: `spare_capacity_mut()[..needed]` is valid for writes of `needed` bytes and
-        // `MaybeUninit<u8>` has identical layout to `u8`. Every stripe is fully written by
+        // `MaybeUninit<u8>` has identical layout to `u8`. Every stripe/row is fully written by
         // `yuv444_to_bgra`/`yuv444_to_rgba` (or zero-filled on error) before `set_len(needed)`.
         let out_slice = unsafe {
             let spare = out_buf.spare_capacity_mut();
             core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), needed)
         };
+
+        if !self.has_auxiliary {
+            let start_off = top * self.stride + left;
+            let planar = yuvutils_rs::YuvPlanarImage {
+                y_plane: &self.y[start_off..],
+                y_stride: plane_stride_u32,
+                u_plane: &self.u[start_off..],
+                u_stride: plane_stride_u32,
+                v_plane: &self.v[start_off..],
+                v_stride: plane_stride_u32,
+                width: row_width_u32,
+                height: u32::try_from(height).unwrap_or(u32::MAX),
+            };
+            let res = if bgra {
+                yuvutils_rs::yuv444_to_bgra(
+                    &planar,
+                    out_slice,
+                    row_stride,
+                    yuvutils_rs::YuvRange::Full,
+                    yuvutils_rs::YuvStandardMatrix::Bt709,
+                )
+            } else {
+                yuvutils_rs::yuv444_to_rgba(
+                    &planar,
+                    out_slice,
+                    row_stride,
+                    yuvutils_rs::YuvRange::Full,
+                    yuvutils_rs::YuvStandardMatrix::Bt709,
+                )
+            };
+            if res.is_err() {
+                out_slice.fill(0);
+            }
+            // SAFETY: All `needed` bytes of `out_slice` were initialized above.
+            unsafe {
+                out_buf.set_len(needed);
+            }
+            return;
+        }
+
+        const STACK_STRIPE_BYTES: usize = 16 * 1024;
+        let stripe_rows = (STACK_STRIPE_BYTES / width).clamp(1, 16).min(height);
+        let stripe_plane_bytes = width * stripe_rows;
+
+        let mut u_stack = [0u8; STACK_STRIPE_BYTES];
+        let mut v_stack = [0u8; STACK_STRIPE_BYTES];
+        let mut u_heap = Vec::new();
+        let mut v_heap = Vec::new();
+        let (u_stripe_buf, v_stripe_buf): (&mut [u8], &mut [u8]) =
+            if stripe_plane_bytes <= STACK_STRIPE_BYTES {
+                (
+                    &mut u_stack[..stripe_plane_bytes],
+                    &mut v_stack[..stripe_plane_bytes],
+                )
+            } else {
+                u_heap.resize(stripe_plane_bytes, 0);
+                v_heap.resize(stripe_plane_bytes, 0);
+                (&mut u_heap[..], &mut v_heap[..])
+            };
 
         let mut row_start = top;
         let mut out_offset = 0;
@@ -273,7 +323,6 @@ impl Yuv444Frame {
                 let row = row_start + r;
                 let line = row * self.stride;
                 let dst_off = r * width;
-                y_stripe_buf[dst_off..dst_off + width].copy_from_slice(&self.y[line + left..line + right]);
                 let u_dst = &mut u_stripe_buf[dst_off..dst_off + width];
                 let v_dst = &mut v_stripe_buf[dst_off..dst_off + width];
                 let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
@@ -300,9 +349,10 @@ impl Yuv444Frame {
                 }
             }
 
+            let y_start_off = row_start * self.stride + left;
             let planar = yuvutils_rs::YuvPlanarImage {
-                y_plane: &y_stripe_buf[..chunk_plane_bytes],
-                y_stride: row_width_u32,
+                y_plane: &self.y[y_start_off..],
+                y_stride: plane_stride_u32,
                 u_plane: &u_stripe_buf[..chunk_plane_bytes],
                 u_stride: row_width_u32,
                 v_plane: &v_stripe_buf[..chunk_plane_bytes],
@@ -747,6 +797,7 @@ mod tests {
     #[test]
     fn to_bgra_into_reuses_buffer_and_swaps_rb() {
         let mut frame = Yuv444Frame::new(72, 20);
+        frame.has_auxiliary = true;
         for (i, y) in frame.y.iter_mut().enumerate() {
             *y = ((i * 19 + 7) & 0xFF) as u8;
         }
@@ -771,5 +822,34 @@ mod tests {
         for (bgra_px, rgba_px) in reused.chunks_exact(4).zip(rgba.chunks_exact(4)) {
             assert_eq!(bgra_px, [rgba_px[2], rgba_px[1], rgba_px[0], 0xFF]);
         }
+    }
+
+    #[test]
+    fn main_view_fast_path_matches_filtered_path() {
+        let view = Yuv420Frame::new(
+            64,
+            32,
+            vec![120u8; 64 * 32],
+            64,
+            vec![90u8; 32 * 16],
+            vec![150u8; 32 * 16],
+            32,
+        )
+        .unwrap();
+        let rect = ExclusiveRectangle {
+            left: 1,
+            top: 1,
+            right: 63,
+            bottom: 31,
+        };
+        let mut fast = Yuv444Frame::new(64, 32);
+        fast.apply_main_view(&view, &[rect.clone()]);
+        assert!(!fast.has_auxiliary);
+
+        let mut slow = fast.clone();
+        slow.has_auxiliary = true;
+
+        assert_eq!(fast.to_bgra(&rect), slow.to_bgra(&rect));
+        assert_eq!(fast.to_rgba(&rect), slow.to_rgba(&rect));
     }
 }

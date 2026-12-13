@@ -1,10 +1,11 @@
 #[cfg(windows)]
 mod win_impl {
+    use std::collections::HashMap;
     use std::ffi::c_void;
 
     use rdp_core::{CoreError, CoreResult, DirtyRect, FrameSurface, ScaleMode};
     use tracing::{debug, warn};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::{
         D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
@@ -24,8 +25,8 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-        DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_DISCARD,
+        DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_DISCARD,
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGIFactory5,
         IDXGISwapChain1,
@@ -181,6 +182,8 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
         nv12_uv_upload: Option<TexWithSrv>,
         gpu_nv12_copy: Option<Nv12CopyTarget>,
         gpu_bgra_copy: Option<TexWithSrv>,
+        nv12_srv_cache_tex: usize,
+        nv12_srv_cache: HashMap<u32, (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
         last_source: Option<LastPresentedSource>,
     }
 
@@ -275,6 +278,8 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                 nv12_uv_upload: None,
                 gpu_nv12_copy: None,
                 gpu_bgra_copy: None,
+                nv12_srv_cache_tex: 0,
+                nv12_srv_cache: HashMap::new(),
                 last_source: None,
             };
             presenter.recreate_rtv()?;
@@ -390,6 +395,8 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             if self.swapchain_size == (w, h) {
                 return Ok(());
             }
+            self.nv12_srv_cache_tex = 0;
+            self.nv12_srv_cache.clear();
 
             // Release all references to backbuffer before calling ResizeBuffers.
             unsafe {
@@ -577,6 +584,18 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             ps: &ID3D11PixelShader,
             srvs: &[Option<ID3D11ShaderResourceView>],
         ) -> CoreResult<()> {
+            self.draw_and_present_with_dirty(src_w, src_h, scale_mode, ps, srvs, None)
+        }
+
+        fn draw_and_present_with_dirty(
+            &self,
+            src_w: u32,
+            src_h: u32,
+            scale_mode: ScaleMode,
+            ps: &ID3D11PixelShader,
+            srvs: &[Option<ID3D11ShaderResourceView>],
+            dirty_rects: Option<&[DirtyRect]>,
+        ) -> CoreResult<()> {
             let rtv = self.rtv.as_ref().ok_or_else(|| {
                 CoreError::RenderBackend("D3D11 render target view is not initialized".to_string())
             })?;
@@ -584,6 +603,10 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             let (vp_w, vp_h) = self.swapchain_size;
             let dst = compute_dest_rect(vp_w, vp_h, src_w, src_h, scale_mode);
             let clear_color = [11.0f32 / 255.0, 15.0f32 / 255.0, 20.0f32 / 255.0, 1.0f32]; // #0B0F14
+            let covers_full_rt = dst.x <= 0
+                && dst.y <= 0
+                && (dst.x + dst.width as i32) >= vp_w as i32
+                && (dst.y + dst.height as i32) >= vp_h as i32;
 
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: dst.x as f32,
@@ -603,7 +626,9 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             unsafe {
                 self.context
                     .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-                self.context.ClearRenderTargetView(rtv, &clear_color);
+                if !covers_full_rt {
+                    self.context.ClearRenderTargetView(rtv, &clear_color);
+                }
                 self.context.RSSetViewports(Some(&[viewport]));
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -626,7 +651,36 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                 DXGI_PRESENT(0)
             };
 
-            let hr = unsafe { self.swapchain.Present(0, present_flags) };
+            let mut dxgi_dirty: Vec<RECT> = if !self.allow_tearing && covers_full_rt {
+                dirty_rects
+                    .filter(|r| !r.is_empty() && r.len() <= 64)
+                    .map(|rects| {
+                        map_dirty_rects_to_dxgi(rects, src_w, src_h, dst, vp_w, vp_h)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let hr = if !dxgi_dirty.is_empty() {
+                let params = DXGI_PRESENT_PARAMETERS {
+                    DirtyRectsCount: dxgi_dirty.len() as u32,
+                    pDirtyRects: dxgi_dirty.as_mut_ptr(),
+                    pScrollRect: std::ptr::null_mut(),
+                    pScrollOffset: std::ptr::null_mut(),
+                };
+                let hr1 = unsafe { self.swapchain.Present1(0, DXGI_PRESENT(0), &params) };
+                if hr1.is_err()
+                    && hr1 != DXGI_ERROR_DEVICE_REMOVED
+                    && hr1 != DXGI_ERROR_DEVICE_RESET
+                {
+                    unsafe { self.swapchain.Present(0, present_flags) }
+                } else {
+                    hr1
+                }
+            } else {
+                unsafe { self.swapchain.Present(0, present_flags) }
+            };
             if hr.is_err() {
                 if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                     return Err(CoreError::DeviceLost(format!(
@@ -780,7 +834,14 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                     }
 
                     self.last_source = Some(LastPresentedSource::BgraUpload);
-                    self.draw_and_present(*width, *height, scale_mode, &self.ps_bgra, &[Some(srv)])?;
+                    self.draw_and_present_with_dirty(
+                        *width,
+                        *height,
+                        scale_mode,
+                        &self.ps_bgra,
+                        &[Some(srv)],
+                        Some(&rects_to_upload),
+                    )?;
                     Ok(rects_to_upload.len())
                 }
 
@@ -808,7 +869,7 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                     let srv = upload.srv.clone();
                     let tex = upload.tex.clone();
 
-                    let mut uploaded_count = 0usize;
+                    let mut uploaded_rects = Vec::with_capacity(patches.len());
                     for patch in patches {
                         let r = patch.rect.clamp(*width, *height);
                         if r.is_empty() {
@@ -854,15 +915,23 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
                                 0,
                             );
                         }
-                        uploaded_count += 1;
+                        uploaded_rects.push(r);
                     }
 
-                    if uploaded_count == 0 {
+                    if uploaded_rects.is_empty() {
                         return Ok(0);
                     }
 
+                    let uploaded_count = uploaded_rects.len();
                     self.last_source = Some(LastPresentedSource::BgraUpload);
-                    self.draw_and_present(*width, *height, scale_mode, &self.ps_bgra, &[Some(srv)])?;
+                    self.draw_and_present_with_dirty(
+                        *width,
+                        *height,
+                        scale_mode,
+                        &self.ps_bgra,
+                        &[Some(srv)],
+                        Some(&uploaded_rects),
+                    )?;
                     Ok(uploaded_count)
                 }
 
@@ -975,12 +1044,27 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
 
                     if desc.Format == DXGI_FORMAT_NV12 {
                         if has_srv_bind {
-                            let (y_srv, uv_srv) = Self::create_nv12_srvs(
-                                &self.device,
-                                borrowed,
-                                desc.ArraySize,
-                                *subresource_index,
-                            )?;
+                            let tex_key = borrowed.as_raw() as usize;
+                            if self.nv12_srv_cache_tex != tex_key {
+                                self.nv12_srv_cache.clear();
+                                self.nv12_srv_cache_tex = tex_key;
+                            } else if self.nv12_srv_cache.len() >= 64 {
+                                self.nv12_srv_cache.clear();
+                            }
+                            let (y_srv, uv_srv) =
+                                if let Some(cached) = self.nv12_srv_cache.get(subresource_index) {
+                                    (cached.0.clone(), cached.1.clone())
+                                } else {
+                                    let pair = Self::create_nv12_srvs(
+                                        &self.device,
+                                        borrowed,
+                                        desc.ArraySize,
+                                        *subresource_index,
+                                    )?;
+                                    self.nv12_srv_cache
+                                        .insert(*subresource_index, (pair.0.clone(), pair.1.clone()));
+                                    pair
+                                };
                             let ps = if desc.ArraySize > 1 {
                                 &self.ps_nv12_array
                             } else {
@@ -1109,6 +1193,97 @@ float4 ps_nv12_array(VSOut inp) : SV_Target {
             }
             self.rtv = None;
             warn!(target: "rdp_render", "Dropping D3d11Presenter");
+        }
+    }
+
+    fn map_dirty_rects_to_dxgi(
+        rects: &[DirtyRect],
+        src_w: u32,
+        src_h: u32,
+        dst: crate::coords::DestRect,
+        vp_w: u32,
+        vp_h: u32,
+    ) -> Vec<RECT> {
+        if src_w == 0 || src_h == 0 || dst.width == 0 || dst.height == 0 || vp_w == 0 || vp_h == 0 {
+            return Vec::new();
+        }
+        let vp_wi = vp_w as i32;
+        let vp_hi = vp_h as i32;
+        let is_one_to_one = dst.width == src_w && dst.height == src_h;
+        let mut out = Vec::with_capacity(rects.len());
+        for r in rects {
+            let clamped = r.clamp(src_w, src_h);
+            if clamped.is_empty() {
+                continue;
+            }
+            let (left, top, right, bottom) = if is_one_to_one {
+                (
+                    dst.x + clamped.x as i32,
+                    dst.y + clamped.y as i32,
+                    dst.x + (clamped.x + clamped.width) as i32,
+                    dst.y + (clamped.y + clamped.height) as i32,
+                )
+            } else {
+                let sx0 = f64::from(clamped.x);
+                let sy0 = f64::from(clamped.y);
+                let sx1 = f64::from(clamped.x + clamped.width);
+                let sy1 = f64::from(clamped.y + clamped.height);
+                let scale_x = f64::from(dst.width) / f64::from(src_w);
+                let scale_y = f64::from(dst.height) / f64::from(src_h);
+                (
+                    dst.x + (sx0 * scale_x).floor() as i32 - 1,
+                    dst.y + (sy0 * scale_y).floor() as i32 - 1,
+                    dst.x + (sx1 * scale_x).ceil() as i32 + 1,
+                    dst.y + (sy1 * scale_y).ceil() as i32 + 1,
+                )
+            };
+            let l = left.clamp(0, vp_wi);
+            let t = top.clamp(0, vp_hi);
+            let ri = right.clamp(0, vp_wi);
+            let b = bottom.clamp(0, vp_hi);
+            if l < ri && t < b {
+                out.push(RECT {
+                    left: l,
+                    top: t,
+                    right: ri,
+                    bottom: b,
+                });
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::coords::DestRect;
+
+        #[test]
+        fn map_dirty_rects_to_dxgi_handles_one_to_one_and_scaled() {
+            let rects = [DirtyRect::new(10, 20, 100, 50)];
+            let dst_1_1 = DestRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            };
+            let mapped = map_dirty_rects_to_dxgi(&rects, 1920, 1080, dst_1_1, 1920, 1080);
+            assert_eq!(mapped.len(), 1);
+            assert_eq!(
+                (mapped[0].left, mapped[0].top, mapped[0].right, mapped[0].bottom),
+                (10, 20, 110, 70)
+            );
+
+            let dst_half = DestRect {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 540,
+            };
+            let mapped_scaled = map_dirty_rects_to_dxgi(&rects, 1920, 1080, dst_half, 960, 540);
+            assert_eq!(mapped_scaled.len(), 1);
+            assert!(mapped_scaled[0].left <= 5 && mapped_scaled[0].right >= 55);
+            assert!(mapped_scaled[0].top <= 10 && mapped_scaled[0].bottom >= 35);
         }
     }
 }

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
 use ironrdp_egfx::decode::{DecoderFactory, GpuTextureFrame, H264Decoder};
 use ironrdp_egfx::pdu::{
-    CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-    CapabilitiesV107Flags, CapabilitySet, Codec1Type,
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use rdp_core::{
@@ -188,6 +188,7 @@ pub struct ClientEgfxHandler {
     event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
     patch_tx: crossbeam_channel::Sender<Vec<u8>>,
     patch_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    avc420_only: bool,
 }
 
 impl ClientEgfxHandler {
@@ -199,12 +200,21 @@ impl ClientEgfxHandler {
         state: Arc<EgfxState>,
         event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
     ) -> Self {
+        Self::with_options(state, event_tx, false)
+    }
+
+    pub fn with_options(
+        state: Arc<EgfxState>,
+        event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+        avc420_only: bool,
+    ) -> Self {
         let (patch_tx, patch_rx) = crossbeam_channel::bounded(8);
         Self {
             state,
             event_tx,
             patch_tx,
             patch_rx,
+            avc420_only,
         }
     }
 
@@ -219,6 +229,50 @@ impl ClientEgfxHandler {
 }
 
 impl GraphicsPipelineHandler for ClientEgfxHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        if self.avc420_only {
+            vec![
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        } else {
+            vec![
+                CapabilitySet::V10_7 {
+                    flags: CapabilitiesV107Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_6 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_5 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_4 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_3 {
+                    flags: CapabilitiesV103Flags::empty(),
+                },
+                CapabilitySet::V10_2 {
+                    flags: CapabilitiesV10Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_1,
+                CapabilitySet::V10 {
+                    flags: CapabilitiesV10Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        }
+    }
+
     fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
         self.state.active.store(true, Ordering::Relaxed);
         let (avc420, avc444) = capability_avc_flags(caps);
@@ -404,9 +458,24 @@ pub fn build_egfx_client_with_gpu(
     d3d11_device: Option<D3d11DeviceHandle>,
     event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
 ) -> GraphicsPipelineClient {
-    let handler = Box::new(ClientEgfxHandler::with_event_tx(
+    let avc420_only = std::env::var_os("RDP_AVC420_ONLY").is_some_and(|v| v == "1");
+    build_egfx_client_with_options(state, enable_h264, d3d11_device, event_tx, avc420_only)
+}
+
+/// Builds a configured [`GraphicsPipelineClient`] with optional D3D11VA zero-copy GPU output,
+/// `event_tx`, and `avc420_only` capability advertisement (skipping AVC444 synthesis for pure
+/// D3D11VA zero-copy AVC420 decoding).
+pub fn build_egfx_client_with_options(
+    state: Arc<EgfxState>,
+    enable_h264: bool,
+    d3d11_device: Option<D3d11DeviceHandle>,
+    event_tx: Option<crossbeam_channel::Sender<RdpEvent>>,
+    avc420_only: bool,
+) -> GraphicsPipelineClient {
+    let handler = Box::new(ClientEgfxHandler::with_options(
         Arc::clone(&state),
         event_tx,
+        avc420_only,
     ));
     let (h264_decoder, factory) = create_egfx_decoder_and_factory(&state, d3d11_device, enable_h264);
     let mut client = GraphicsPipelineClient::new(handler, h264_decoder);
@@ -538,5 +607,19 @@ mod tests {
         assert_eq!(state.bitmap_updates(), 2);
         assert_eq!(state.h264_updates(), 1);
         assert_eq!(state.last_codec_name(), "AVC420");
+    }
+
+    #[test]
+    fn avc420_only_option_advertises_v8_1_without_avc444() {
+        let state = EgfxState::new();
+        let avc420_handler = ClientEgfxHandler::with_options(Arc::clone(&state), None, true);
+        let caps = avc420_handler.capabilities();
+        assert_eq!(caps.len(), 2);
+        let (avc420, avc444) = capability_avc_flags(&caps[0]);
+        assert!(avc420);
+        assert!(!avc444);
+
+        let full_handler = ClientEgfxHandler::with_options(state, None, false);
+        assert!(full_handler.capabilities().len() > 2);
     }
 }

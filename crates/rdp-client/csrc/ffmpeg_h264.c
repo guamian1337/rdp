@@ -16,10 +16,28 @@
 typedef struct FfmpegH264Ctx {
     AVCodecContext* codec_ctx;
     AVBufferRef* hw_device_ctx;
+    ID3D10Multithread* d3d10_mt;
     AVPacket* pkt;
     AVFrame* frame;
     AVFrame* sw_frame;
 } FfmpegH264Ctx;
+
+/* {9B7E4E00-342C-4106-A19F-4F2704F689F0} */
+static const GUID kIID_ID3D10Multithread = {
+    0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+
+static void d3d11_lock(void* lock_ctx) {
+    if (lock_ctx) {
+        ID3D10Multithread_Enter((ID3D10Multithread*)lock_ctx);
+    }
+}
+
+static void d3d11_unlock(void* lock_ctx) {
+    if (lock_ctx) {
+        ID3D10Multithread_Leave((ID3D10Multithread*)lock_ctx);
+    }
+}
 
 typedef struct FfmpegDecodedFrame {
     int width;
@@ -37,9 +55,21 @@ typedef struct FfmpegD3d11Frame {
 } FfmpegD3d11Frame;
 
 static enum AVPixelFormat get_d3d11_format(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts) {
-    (void)ctx;
     for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
         if (*p == AV_PIX_FMT_D3D11) {
+            if (ctx->hw_device_ctx && !ctx->hw_frames_ctx) {
+                AVBufferRef* frames_ref = NULL;
+                if (avcodec_get_hw_frames_parameters(ctx, ctx->hw_device_ctx, AV_PIX_FMT_D3D11, &frames_ref) >= 0 && frames_ref) {
+                    AVHWFramesContext* frames_ctx = (AVHWFramesContext*)frames_ref->data;
+                    AVD3D11VAFramesContext* d3d_frames = (AVD3D11VAFramesContext*)frames_ctx->hwctx;
+                    d3d_frames->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+                    if (av_hwframe_ctx_init(frames_ref) >= 0) {
+                        ctx->hw_frames_ctx = frames_ref;
+                    } else {
+                        av_buffer_unref(&frames_ref);
+                    }
+                }
+            }
             return *p;
         }
     }
@@ -65,11 +95,13 @@ FfmpegH264Ctx* ffmpeg_h264_create(int prefer_hw_d3d11, void* d3d11_device) {
         goto fail;
     }
 
-    /* Low-latency slice threading: 1 packet in -> 1 frame out immediately. */
+    /* Low-latency slice threading: 1 packet in -> 1 frame out immediately.
+     * In pure CPU mode (prefer_hw_d3d11 == 0), RDP H.264 uses single-slice frames so
+     * multi-thread slice decoding adds synchronization overhead with no speedup. */
     ctx->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
     ctx->codec_ctx->thread_type = FF_THREAD_SLICE;
-    ctx->codec_ctx->thread_count = 4;
+    ctx->codec_ctx->thread_count = prefer_hw_d3d11 ? 4 : 1;
 
     if (prefer_hw_d3d11 && d3d11_device != NULL) {
         AVBufferRef* hw_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
@@ -79,6 +111,15 @@ FfmpegH264Ctx* ffmpeg_h264_create(int prefer_hw_d3d11, void* d3d11_device) {
             ID3D11Device* dev = (ID3D11Device*)d3d11_device;
             ID3D11Device_AddRef(dev);
             d3d_ctx->device = dev;
+
+            ID3D10Multithread* mt = NULL;
+            if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &kIID_ID3D10Multithread, (void**)&mt)) && mt) {
+                ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
+                ctx->d3d10_mt = mt;
+                d3d_ctx->lock_ctx = mt;
+                d3d_ctx->lock = d3d11_lock;
+                d3d_ctx->unlock = d3d11_unlock;
+            }
 
             if (av_hwdevice_ctx_init(hw_ref) >= 0) {
                 ctx->hw_device_ctx = hw_ref;
@@ -112,6 +153,7 @@ fail:
     if (ctx->pkt) av_packet_free(&ctx->pkt);
     if (ctx->hw_device_ctx) av_buffer_unref(&ctx->hw_device_ctx);
     if (ctx->codec_ctx) avcodec_free_context(&ctx->codec_ctx);
+    if (ctx->d3d10_mt) ID3D10Multithread_Release(ctx->d3d10_mt);
     free(ctx);
     return NULL;
 }
@@ -248,5 +290,6 @@ void ffmpeg_h264_destroy(FfmpegH264Ctx* ctx) {
     if (ctx->pkt) av_packet_free(&ctx->pkt);
     if (ctx->hw_device_ctx) av_buffer_unref(&ctx->hw_device_ctx);
     if (ctx->codec_ctx) avcodec_free_context(&ctx->codec_ctx);
+    if (ctx->d3d10_mt) ID3D10Multithread_Release(ctx->d3d10_mt);
     free(ctx);
 }
