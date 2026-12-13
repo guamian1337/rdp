@@ -579,10 +579,7 @@ impl CpuPresenter {
         }
 
         unsafe {
-            if scale_mode == ScaleMode::Original
-                && dst.width == self.fb_width
-                && dst.height == self.fb_height
-            {
+            if dst.width == self.fb_width && dst.height == self.fb_height {
                 for r in &self.last_dirty_rects {
                     let _ = BitBlt(
                         hdc,

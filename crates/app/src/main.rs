@@ -255,6 +255,7 @@ impl SessionManager {
                                                 );
                                             });
                                             with_mgr(|mgr| {
+                                                mgr.shared_d3d11 = None;
                                                 if mgr.active_id.as_deref() == Some(sid.as_str()) {
                                                     with_ui(|ui| {
                                                         ui.set_gpu_adapter(None, ActiveRenderBackend::Cpu);
