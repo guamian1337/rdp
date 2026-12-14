@@ -52,7 +52,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
-    use tracing::{debug, warn};
+    use tracing::{debug, info, warn};
     use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateDIBSection,
@@ -61,21 +61,23 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_MENU,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyWindow, GA_ROOT, GWLP_USERDATA, GetAncestor, GetCursorPos,
         GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HCURSOR,
         HHOOK, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IsChild, IsWindow, KBDLLHOOKSTRUCT,
-        LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, LoadCursorW, PostMessageW, RegisterClassW,
+        LLKHF_ALTDOWN, LLKHF_EXTENDED, LoadCursorW, MA_ACTIVATE, PostMessageW, RegisterClassW,
         SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
         SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL,
         WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WindowFromPoint, XBUTTON1,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint, XBUTTON1,
     };
     use windows::core::{PCWSTR, w};
 
@@ -102,13 +104,17 @@ mod win_impl {
         ctrl_down: bool,
         win_held: &mut bool,
     ) -> bool {
-        const VK_TAB_U32: u32 = 0x09;
-        const VK_ESCAPE_U32: u32 = 0x1B;
-        const VK_SPACE_U32: u32 = 0x20;
+        const VK_CONTROL_U32: u32 = 0x11;
+        const VK_MENU_U32: u32 = 0x12;
         const VK_SNAPSHOT_U32: u32 = 0x2C;
         const VK_LWIN_U32: u32 = 0x5B;
         const VK_RWIN_U32: u32 = 0x5C;
-        const VK_F4_U32: u32 = 0x73;
+        const VK_F1_U32: u32 = 0x70;
+        const VK_F12_U32: u32 = 0x7B;
+        const VK_LCONTROL_U32: u32 = 0xA2;
+        const VK_RCONTROL_U32: u32 = 0xA3;
+        const VK_LMENU_U32: u32 = 0xA4;
+        const VK_RMENU_U32: u32 = 0xA5;
 
         if vk == VK_LWIN_U32 || vk == VK_RWIN_U32 {
             *win_held = pressed;
@@ -117,13 +123,21 @@ mod win_impl {
         if *win_held {
             return true;
         }
-        if alt_down && matches!(vk, VK_TAB_U32 | VK_ESCAPE_U32 | VK_F4_U32 | VK_SPACE_U32) {
+        if matches!(
+            vk,
+            VK_CONTROL_U32
+                | VK_MENU_U32
+                | VK_LCONTROL_U32
+                | VK_RCONTROL_U32
+                | VK_LMENU_U32
+                | VK_RMENU_U32
+        ) {
             return true;
         }
-        if ctrl_down && vk == VK_ESCAPE_U32 {
+        if alt_down || ctrl_down {
             return true;
         }
-        if vk == VK_SNAPSHOT_U32 {
+        if vk == VK_SNAPSHOT_U32 || (VK_F1_U32..=VK_F12_U32).contains(&vk) {
             return true;
         }
         false
@@ -138,9 +152,6 @@ mod win_impl {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
 
         let action: Option<(Arc<Mutex<HostState>>, u16, bool, bool)> = KB_HOOK_STATE.with(|cell| {
             let Ok(mut st) = cell.try_borrow_mut() else {
@@ -164,7 +175,8 @@ mod win_impl {
             };
 
             let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let alt_down = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
+            let alt_down = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0
+                || unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
             let ctrl_down =
                 unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
@@ -220,6 +232,7 @@ mod win_impl {
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0) } {
                     Ok(hhook) => {
                         st.hook = hhook.0 as isize;
+                        info!(hwnd = hwnd_raw, hook = st.hook, "Installed WH_KEYBOARD_LL hook for RDP viewport");
                     }
                     Err(e) => {
                         warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed");
@@ -498,6 +511,12 @@ mod win_impl {
                     }
                 }
                 return LRESULT(0);
+            }
+            WM_MOUSEACTIVATE => {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                return LRESULT(MA_ACTIVATE as isize);
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -797,9 +816,13 @@ mod win_impl {
         }
 
         pub fn set_visible(&self, visible: bool) -> CoreResult<()> {
+            let hwnd = self.hwnd();
             let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
             unsafe {
-                let _ = ShowWindow(self.hwnd(), cmd);
+                let _ = ShowWindow(hwnd, cmd);
+                if visible && GetAncestor(hwnd, GA_ROOT) == GetForegroundWindow() {
+                    let _ = SetFocus(Some(hwnd));
+                }
             }
             Ok(())
         }
@@ -947,19 +970,29 @@ mod win_impl {
             assert!(should_intercept_system_shortcut(0x5B, false, false, false, &mut win_held));
             assert!(!win_held);
 
+            // Standalone modifier keys (Ctrl / Alt)
+            assert!(should_intercept_system_shortcut(0xA2, true, false, false, &mut win_held)); // VK_LCONTROL
+            assert!(should_intercept_system_shortcut(0xA2, false, false, false, &mut win_held));
+            assert!(should_intercept_system_shortcut(0xA4, true, false, false, &mut win_held)); // VK_LMENU
+            assert!(should_intercept_system_shortcut(0xA4, false, false, false, &mut win_held));
+
             // Alt+Tab, Alt+Esc, Alt+F4, Alt+Space
             assert!(should_intercept_system_shortcut(0x09, true, true, false, &mut win_held));
             assert!(should_intercept_system_shortcut(0x1B, true, true, false, &mut win_held));
             assert!(should_intercept_system_shortcut(0x73, true, true, false, &mut win_held));
             assert!(should_intercept_system_shortcut(0x20, true, true, false, &mut win_held));
 
-            // Ctrl+Esc & PrintScreen
+            // Ctrl+Esc, Ctrl+C, Ctrl+Space & PrintScreen / F1-F12
             assert!(should_intercept_system_shortcut(0x1B, true, false, true, &mut win_held));
+            assert!(should_intercept_system_shortcut(b'C' as u32, true, false, true, &mut win_held));
+            assert!(should_intercept_system_shortcut(0x20, true, false, true, &mut win_held));
             assert!(should_intercept_system_shortcut(0x2C, true, false, false, &mut win_held));
+            assert!(should_intercept_system_shortcut(0x70, true, false, false, &mut win_held)); // F1
+            assert!(should_intercept_system_shortcut(0x7B, true, false, false, &mut win_held)); // F12
 
-            // Normal letter keys and Ctrl+C pass through
+            // Normal letter keys without Ctrl/Alt/Win pass through for IME
             assert!(!should_intercept_system_shortcut(b'A' as u32, true, false, false, &mut win_held));
-            assert!(!should_intercept_system_shortcut(b'C' as u32, true, false, true, &mut win_held));
+            assert!(!should_intercept_system_shortcut(0x20, true, false, false, &mut win_held)); // Space
         }
     }
 }
