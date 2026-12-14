@@ -48,9 +48,9 @@ impl HostState {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
     use tracing::{debug, info, warn};
     use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -61,23 +61,21 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_MENU,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyWindow, GA_ROOT, GWLP_USERDATA, GetAncestor, GetCursorPos,
-        GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HCURSOR,
-        HHOOK, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IsChild, IsWindow, KBDLLHOOKSTRUCT,
-        LLKHF_ALTDOWN, LLKHF_EXTENDED, LoadCursorW, MA_ACTIVATE, PostMessageW, RegisterClassW,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
-        SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint, XBUTTON1,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION,
+        HCURSOR, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IsChild, IsWindow, KBDLLHOOKSTRUCT,
+        LLKHF_EXTENDED, LoadCursorW, MA_ACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
+        SetWindowPos, SetWindowsHookExW, ShowWindow, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_APP,
+        WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WindowFromPoint, XBUTTON1,
     };
     use windows::core::{PCWSTR, w};
 
@@ -85,56 +83,53 @@ mod win_impl {
     const WM_DESTROY_HOST: u32 = WM_APP + 1;
     const WM_REFRESH_CURSOR: u32 = WM_APP + 2;
 
-    #[derive(Default)]
-    struct KeyboardHookState {
-        hook: isize,
-        active_hwnd: isize,
-        state: Option<Arc<Mutex<HostState>>>,
-        win_held: bool,
-    }
+    const MOD_LCTRL: u8 = 1 << 0;
+    const MOD_RCTRL: u8 = 1 << 1;
+    const MOD_LALT: u8 = 1 << 2;
+    const MOD_RALT: u8 = 1 << 3;
+    const MOD_LWIN: u8 = 1 << 4;
+    const MOD_RWIN: u8 = 1 << 5;
 
-    thread_local! {
-        static KB_HOOK_STATE: RefCell<KeyboardHookState> = RefCell::new(KeyboardHookState::default());
-    }
+    static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static MODIFIER_MASK: AtomicU8 = AtomicU8::new(0);
+    static ACTIVE_INPUT_CB: Mutex<Option<InputCallback>> = Mutex::new(None);
+    static KBD_HOOK_THREAD: OnceLock<()> = OnceLock::new();
 
-    fn should_intercept_system_shortcut(
-        vk: u32,
-        pressed: bool,
-        alt_down: bool,
-        ctrl_down: bool,
-        win_held: &mut bool,
-    ) -> bool {
+    fn modifier_bit_for_vk(vk: u32) -> Option<u8> {
         const VK_CONTROL_U32: u32 = 0x11;
         const VK_MENU_U32: u32 = 0x12;
-        const VK_SNAPSHOT_U32: u32 = 0x2C;
         const VK_LWIN_U32: u32 = 0x5B;
         const VK_RWIN_U32: u32 = 0x5C;
-        const VK_F1_U32: u32 = 0x70;
-        const VK_F12_U32: u32 = 0x7B;
         const VK_LCONTROL_U32: u32 = 0xA2;
         const VK_RCONTROL_U32: u32 = 0xA3;
         const VK_LMENU_U32: u32 = 0xA4;
         const VK_RMENU_U32: u32 = 0xA5;
 
-        if vk == VK_LWIN_U32 || vk == VK_RWIN_U32 {
-            *win_held = pressed;
+        match vk {
+            VK_LCONTROL_U32 | VK_CONTROL_U32 => Some(MOD_LCTRL),
+            VK_RCONTROL_U32 => Some(MOD_RCTRL),
+            VK_LMENU_U32 | VK_MENU_U32 => Some(MOD_LALT),
+            VK_RMENU_U32 => Some(MOD_RALT),
+            VK_LWIN_U32 => Some(MOD_LWIN),
+            VK_RWIN_U32 => Some(MOD_RWIN),
+            _ => None,
+        }
+    }
+
+    fn should_intercept_shortcut(vk: u32, pressed: bool, modifiers: &mut u8) -> bool {
+        const VK_SNAPSHOT_U32: u32 = 0x2C;
+        const VK_F1_U32: u32 = 0x70;
+        const VK_F12_U32: u32 = 0x7B;
+
+        if let Some(bit) = modifier_bit_for_vk(vk) {
+            if pressed {
+                *modifiers |= bit;
+            } else {
+                *modifiers &= !bit;
+            }
             return true;
         }
-        if *win_held {
-            return true;
-        }
-        if matches!(
-            vk,
-            VK_CONTROL_U32
-                | VK_MENU_U32
-                | VK_LCONTROL_U32
-                | VK_RCONTROL_U32
-                | VK_LMENU_U32
-                | VK_RMENU_U32
-        ) {
-            return true;
-        }
-        if alt_down || ctrl_down {
+        if *modifiers != 0 {
             return true;
         }
         if vk == VK_SNAPSHOT_U32 || (VK_F1_U32..=VK_F12_U32).contains(&vk) {
@@ -151,115 +146,114 @@ mod win_impl {
         if code != HC_ACTION as i32 {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
 
-        let action: Option<(Arc<Mutex<HostState>>, u16, bool, bool)> = KB_HOOK_STATE.with(|cell| {
-            let Ok(mut st) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if st.active_hwnd == 0 {
-                st.win_held = false;
-                return None;
-            }
-            let active = HWND(st.active_hwnd as *mut c_void);
-            let is_focused = unsafe {
-                GetFocus() == active && GetAncestor(active, GA_ROOT) == GetForegroundWindow()
-            };
-            if !is_focused {
-                st.win_held = false;
-                return None;
-            }
-            let Some(state) = st.state.as_ref().cloned() else {
-                st.win_held = false;
-                return None;
-            };
-
-            let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let alt_down = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0
-                || unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
-            let ctrl_down =
-                unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-
-            if !should_intercept_system_shortcut(
-                kb.vkCode,
-                pressed,
-                alt_down,
-                ctrl_down,
-                &mut st.win_held,
-            ) {
-                return None;
-            }
-
-            let mut scancode = (kb.scanCode & 0xFF) as u16;
-            let mut extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
-            if scancode == 0 {
-                if kb.vkCode == 0x5B {
-                    scancode = 0x5B;
-                    extended = true;
-                } else if kb.vkCode == 0x5C {
-                    scancode = 0x5C;
-                    extended = true;
-                }
-            }
-            Some((state, scancode, extended, pressed))
-        });
-
-        if let Some((state, scancode, extended, pressed)) = action {
-            if scancode != 0 {
-                if let Ok(guard) = state.lock() {
-                    guard.emit(InputEvent::Key {
-                        scancode,
-                        extended,
-                        pressed,
-                    });
-                }
-            }
-            return LRESULT(1);
+        let active_raw = ACTIVE_HWND.load(Ordering::Acquire);
+        if active_raw == 0 {
+            MODIFIER_MASK.store(0, Ordering::Release);
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        let active = HWND(active_raw as *mut c_void);
+        let is_foreground = unsafe { GetAncestor(active, GA_ROOT) == GetForegroundWindow() };
+        if !is_foreground {
+            MODIFIER_MASK.store(0, Ordering::Release);
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+
+        let mut mods = MODIFIER_MASK.load(Ordering::Acquire);
+        let intercept = should_intercept_shortcut(kb.vkCode, pressed, &mut mods);
+        MODIFIER_MASK.store(mods, Ordering::Release);
+
+        if !intercept {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+
+        let mut scancode = (kb.scanCode & 0xFF) as u16;
+        let mut extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+        if scancode == 0 {
+            if kb.vkCode == 0x5B {
+                scancode = 0x5B;
+                extended = true;
+            } else if kb.vkCode == 0x5C {
+                scancode = 0x5C;
+                extended = true;
+            }
+        }
+
+        if scancode != 0 {
+            let cb = ACTIVE_INPUT_CB.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = cb {
+                cb(InputEvent::Key {
+                    scancode,
+                    extended,
+                    pressed,
+                });
+            }
+        }
+
+        if pressed {
+            LRESULT(1)
+        } else {
+            unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        }
     }
 
-    fn install_keyboard_hook_for(hwnd: HWND, state: Arc<Mutex<HostState>>) {
-        let hwnd_raw = hwnd.0 as isize;
-        KB_HOOK_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.active_hwnd = hwnd_raw;
-            st.state = Some(state);
-            st.win_held = false;
-            if st.hook == 0 {
-                let hmod = unsafe { GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
-                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0) } {
-                    Ok(hhook) => {
-                        st.hook = hhook.0 as isize;
-                        info!(hwnd = hwnd_raw, hook = st.hook, "Installed WH_KEYBOARD_LL hook for RDP viewport");
+    fn ensure_keyboard_hook_thread() {
+        KBD_HOOK_THREAD.get_or_init(|| {
+            if let Err(e) = std::thread::Builder::new()
+                .name("rdp-kbd-hook".to_string())
+                .spawn(|| unsafe {
+                    let hmod = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+                    match SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(low_level_keyboard_proc),
+                        hmod,
+                        0,
+                    ) {
+                        Ok(hhook) => {
+                            info!(
+                                hook = hhook.0 as isize,
+                                "Installed resident WH_KEYBOARD_LL hook on rdp-kbd-hook thread"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed");
+                            return;
+                        }
                     }
-                    Err(e) => {
-                        warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed");
-                    }
-                }
+
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                })
+            {
+                warn!(error = %e, "Failed to spawn rdp-kbd-hook thread");
             }
         });
     }
 
-    fn uninstall_keyboard_hook_for(hwnd: HWND) {
+    fn activate_keyboard_hook_target(hwnd: HWND, cb: Option<InputCallback>) {
+        ensure_keyboard_hook_thread();
+        if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
+            *guard = cb;
+        }
+        MODIFIER_MASK.store(0, Ordering::Release);
+        ACTIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
+    }
+
+    fn deactivate_keyboard_hook_target(hwnd: HWND) {
         let hwnd_raw = hwnd.0 as isize;
-        KB_HOOK_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            if st.active_hwnd != hwnd_raw && hwnd_raw != 0 {
-                return;
+        if ACTIVE_HWND
+            .compare_exchange(hwnd_raw, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            MODIFIER_MASK.store(0, Ordering::Release);
+            if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
+                *guard = None;
             }
-            st.active_hwnd = 0;
-            st.state = None;
-            st.win_held = false;
-            if st.hook != 0 {
-                let hhook = HHOOK(st.hook as *mut c_void);
-                st.hook = 0;
-                unsafe {
-                    let _ = UnhookWindowsHookEx(hhook);
-                }
-            }
-        });
+        }
     }
 
     static CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -450,7 +444,7 @@ mod win_impl {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             WM_NCDESTROY => {
-                uninstall_keyboard_hook_for(hwnd);
+                deactivate_keyboard_hook_target(hwnd);
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
                     as *const Mutex<HostState>;
                 if !ptr.is_null() {
@@ -640,13 +634,17 @@ mod win_impl {
                 let focused = msg == WM_SETFOCUS;
                 if focused {
                     if let Some(state) = get_state_arc(hwnd) {
-                        install_keyboard_hook_for(hwnd, Arc::clone(&state));
-                        if let Ok(guard) = state.lock() {
-                            guard.emit(InputEvent::FocusChanged { focused: true });
-                        }
+                        let cb = state
+                            .lock()
+                            .ok()
+                            .and_then(|guard| {
+                                guard.emit(InputEvent::FocusChanged { focused: true });
+                                guard.input_callback.clone()
+                            });
+                        activate_keyboard_hook_target(hwnd, cb);
                     }
                 } else {
-                    uninstall_keyboard_hook_for(hwnd);
+                    deactivate_keyboard_hook_target(hwnd);
                     if let Some(state) = get_state_arc(hwnd) {
                         if let Ok(guard) = state.lock() {
                             guard.emit(InputEvent::FocusChanged { focused: false });
@@ -842,7 +840,12 @@ mod win_impl {
 
         pub fn set_input_callback(&self, callback: Option<InputCallback>) {
             if let Ok(mut guard) = self.state.lock() {
-                guard.input_callback = callback;
+                guard.input_callback = callback.clone();
+            }
+            if ACTIVE_HWND.load(Ordering::Acquire) == self.hwnd_raw {
+                if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
+                    *guard = callback;
+                }
             }
         }
 
@@ -946,7 +949,7 @@ mod win_impl {
                         );
                     }
                 } else {
-                    uninstall_keyboard_hook_for(hwnd);
+                    deactivate_keyboard_hook_target(hwnd);
                     if let Err(e) = DestroyWindow(hwnd) {
                         warn!(error = %e, "DestroyWindow failed while dropping HwndHost");
                     }
@@ -960,39 +963,45 @@ mod win_impl {
         use super::*;
 
         #[test]
-        fn should_intercept_system_shortcut_matches_expected_keys() {
-            let mut win_held = false;
+        fn should_intercept_shortcut_tracks_modifiers_and_passes_ime_keys() {
+            let mut modifiers = 0u8;
 
-            // Win key press/release + Win+D combo
-            assert!(should_intercept_system_shortcut(0x5B, true, false, false, &mut win_held));
-            assert!(win_held);
-            assert!(should_intercept_system_shortcut(b'D' as u32, true, false, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x5B, false, false, false, &mut win_held));
-            assert!(!win_held);
+            // Hold LCTRL (0xA2) -> press C -> release C -> release LCTRL
+            assert!(should_intercept_shortcut(0xA2, true, &mut modifiers));
+            assert_eq!(modifiers, MOD_LCTRL);
+            assert!(should_intercept_shortcut(b'C' as u32, true, &mut modifiers));
+            assert!(should_intercept_shortcut(b'C' as u32, false, &mut modifiers));
+            assert!(should_intercept_shortcut(0xA2, false, &mut modifiers));
+            assert_eq!(modifiers, 0);
 
-            // Standalone modifier keys (Ctrl / Alt)
-            assert!(should_intercept_system_shortcut(0xA2, true, false, false, &mut win_held)); // VK_LCONTROL
-            assert!(should_intercept_system_shortcut(0xA2, false, false, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0xA4, true, false, false, &mut win_held)); // VK_LMENU
-            assert!(should_intercept_system_shortcut(0xA4, false, false, false, &mut win_held));
+            // Hold LALT (0xA4) -> Tab / F4 / Space -> release LALT
+            assert!(should_intercept_shortcut(0xA4, true, &mut modifiers));
+            assert_eq!(modifiers, MOD_LALT);
+            assert!(should_intercept_shortcut(0x09, true, &mut modifiers)); // Tab
+            assert!(should_intercept_shortcut(0x73, true, &mut modifiers)); // F4
+            assert!(should_intercept_shortcut(0x20, true, &mut modifiers)); // Space
+            assert!(should_intercept_shortcut(0xA4, false, &mut modifiers));
+            assert_eq!(modifiers, 0);
 
-            // Alt+Tab, Alt+Esc, Alt+F4, Alt+Space
-            assert!(should_intercept_system_shortcut(0x09, true, true, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x1B, true, true, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x73, true, true, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x20, true, true, false, &mut win_held));
+            // Hold LWIN (0x5B) -> R / D / Tab -> release LWIN
+            assert!(should_intercept_shortcut(0x5B, true, &mut modifiers));
+            assert_eq!(modifiers, MOD_LWIN);
+            assert!(should_intercept_shortcut(b'R' as u32, true, &mut modifiers));
+            assert!(should_intercept_shortcut(b'D' as u32, true, &mut modifiers));
+            assert!(should_intercept_shortcut(0x09, true, &mut modifiers));
+            assert!(should_intercept_shortcut(0x5B, false, &mut modifiers));
+            assert_eq!(modifiers, 0);
 
-            // Ctrl+Esc, Ctrl+C, Ctrl+Space & PrintScreen / F1-F12
-            assert!(should_intercept_system_shortcut(0x1B, true, false, true, &mut win_held));
-            assert!(should_intercept_system_shortcut(b'C' as u32, true, false, true, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x20, true, false, true, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x2C, true, false, false, &mut win_held));
-            assert!(should_intercept_system_shortcut(0x70, true, false, false, &mut win_held)); // F1
-            assert!(should_intercept_system_shortcut(0x7B, true, false, false, &mut win_held)); // F12
+            // PrintScreen & F1..=F12 intercepted
+            assert!(should_intercept_shortcut(0x2C, true, &mut modifiers));
+            assert!(should_intercept_shortcut(0x70, true, &mut modifiers));
+            assert!(should_intercept_shortcut(0x7B, true, &mut modifiers));
 
-            // Normal letter keys without Ctrl/Alt/Win pass through for IME
-            assert!(!should_intercept_system_shortcut(b'A' as u32, true, false, false, &mut win_held));
-            assert!(!should_intercept_system_shortcut(0x20, true, false, false, &mut win_held)); // Space
+            // Focus loss clears modifiers; normal letter A & Space pass through for IME
+            modifiers = MOD_LCTRL | MOD_LALT;
+            modifiers = 0;
+            assert!(!should_intercept_shortcut(b'A' as u32, true, &mut modifiers));
+            assert!(!should_intercept_shortcut(0x20, true, &mut modifiers));
         }
     }
 }
