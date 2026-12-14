@@ -1133,7 +1133,28 @@ mod win_impl {
             if fg == parent {
                 let sent = unsafe { SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) };
                 assert_eq!(sent, 2);
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < deadline {
+                    unsafe {
+                        let mut msg = MSG::default();
+                        while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                            &mut msg,
+                            None,
+                            0,
+                            0,
+                            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                        )
+                        .as_bool()
+                        {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if got_win_down.load(Ordering::Acquire) && got_win_up.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 assert!(got_win_down.load(Ordering::Acquire), "remote must receive Win down");
                 assert!(got_win_up.load(Ordering::Acquire), "remote must receive Win up");
                 assert_eq!(
