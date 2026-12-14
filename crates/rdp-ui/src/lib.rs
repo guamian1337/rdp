@@ -575,7 +575,6 @@ impl WorkbenchUi {
         self.set_dark_theme(settings.dark_theme);
         self.window.set_rail_collapsed(settings.compact_rail);
         self.set_render_backend(settings.default_backend);
-        self.window.set_prefer_igpu(settings.prefer_igpu);
         self.set_scale_mode(settings.default_scale_mode);
         self.window
             .set_default_enable_egfx(settings.default_enable_egfx);
@@ -596,7 +595,6 @@ impl WorkbenchUi {
             dark_theme: self.window.get_dark_theme(),
             compact_rail: self.window.get_rail_collapsed(),
             default_backend: models::index_to_backend(self.window.get_render_backend()),
-            prefer_igpu: self.window.get_prefer_igpu(),
             default_scale_mode: models::index_to_scale_mode(self.window.get_scale_mode()),
             default_enable_egfx: self.window.get_default_enable_egfx(),
             default_prefer_hw_decode: self.window.get_default_prefer_hw_decode(),
@@ -786,7 +784,6 @@ impl WorkbenchUi {
                     dark_theme: win.get_dark_theme(),
                     compact_rail: win.get_rail_collapsed(),
                     default_backend: models::index_to_backend(win.get_render_backend()),
-                    prefer_igpu: win.get_prefer_igpu(),
                     default_scale_mode: models::index_to_scale_mode(win.get_scale_mode()),
                     default_enable_egfx: win.get_default_enable_egfx(),
                     default_prefer_hw_decode: win.get_default_prefer_hw_decode(),

@@ -1372,4 +1372,82 @@ mod tests {
             let _ = DestroyWindow(parent);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn d3d11_mixed_codec_batch_composes_into_single_canvas() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("RdpMixedCodecTestParent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .expect("CreateWindowExW test parent");
+
+        let mut presenter = Win32ViewportPresenter::new(GpuDeviceConfig::default());
+        presenter
+            .attach(
+                RawHwnd::from_raw(parent.0 as isize),
+                ViewportRect::new(0, 0, 160, 120),
+            )
+            .expect("attach");
+
+        // Mix NV12 + BgraPatches + BgraDirty in one batch at 16x16.
+        let nv12 = FrameSurface::Nv12 {
+            width: 16,
+            height: 16,
+            y_stride: 16,
+            uv_stride: 16,
+            y_plane: vec![128u8; 16 * 16].into(),
+            uv_plane: vec![128u8; 16 * 8].into(),
+        };
+        let patches = FrameSurface::BgraPatches {
+            width: 16,
+            height: 16,
+            patches: vec![rdp_core::BgraPatch {
+                rect: DirtyRect::new(2, 2, 4, 4),
+                stride: 4 * 4,
+                data: vec![0xAAu8; 4 * 4 * 4].into(),
+            }],
+        };
+        let dirty = FrameSurface::BgraDirty {
+            width: 16,
+            height: 16,
+            stride: 16 * 4,
+            data: vec![0x55u8; 16 * 16 * 4].into(),
+            dirty_rects: vec![DirtyRect::new(8, 8, 4, 4)],
+        };
+
+        let stats = presenter
+            .present_batch(&[nv12, patches, dirty.clone()])
+            .expect("present_batch mixed");
+        assert!(stats.dirty_rect_count >= 3);
+
+        // Hidden mixed batch + show triggers redraw without error.
+        presenter.set_visible(false).expect("hide");
+        let _ = presenter.present_batch(&[dirty]).expect("hidden mixed");
+        presenter.set_visible(true).expect("show");
+
+        presenter.detach().expect("detach");
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
 }

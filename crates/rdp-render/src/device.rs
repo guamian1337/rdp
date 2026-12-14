@@ -183,10 +183,10 @@ mod win_impl {
             .collect())
     }
 
-    fn pick_adapter(
-        mut candidates: Vec<EnumeratedAdapter>,
+    fn pick_adapter_index(
+        candidates: &[GpuAdapterInfo],
         config: &GpuDeviceConfig,
-    ) -> CoreResult<EnumeratedAdapter> {
+    ) -> CoreResult<usize> {
         if candidates.is_empty() {
             return Err(CoreError::RenderBackend(
                 "No DXGI graphics adapters found".to_string(),
@@ -197,9 +197,9 @@ mod win_impl {
         if let Some((low, high)) = config.preferred_adapter_luid {
             if let Some(pos) = candidates
                 .iter()
-                .position(|c| c.info.luid_low == low && c.info.luid_high == high)
+                .position(|info| info.luid_low == low && info.luid_high == high)
             {
-                return Ok(candidates.swap_remove(pos));
+                return Ok(pos);
             }
             warn!(
                 luid_low = low,
@@ -208,42 +208,29 @@ mod win_impl {
             );
         }
 
-        // 2. Filter out software (WARP) unless allowed
-        let hw_candidates: Vec<EnumeratedAdapter> = candidates
-            .into_iter()
-            .filter(|c| !c.info.is_software || config.allow_warp_fallback)
-            .collect();
-
-        if hw_candidates.is_empty() {
-            return Err(CoreError::RenderBackend(
-                "No hardware DXGI adapter available and WARP fallback is disabled".to_string(),
-            ));
+        // 2. Pick the first hardware adapter in DXGI default enumeration order
+        //    (the system/display default primary GPU).
+        if let Some(pos) = candidates.iter().position(|info| !info.is_software) {
+            return Ok(pos);
         }
 
-        // 3. Score candidates:
-        //    - Non-software always beats software.
-        //    - If prefer_integrated_gpu: integrated beats discrete.
-        //    - Otherwise: discrete (higher dedicated VRAM) beats integrated.
-        let mut ranked = hw_candidates;
-        ranked.sort_by_key(|c| {
-            let sw_rank = if c.info.is_software { 1u8 } else { 0u8 };
-            let igpu_rank = if config.prefer_integrated_gpu {
-                if c.info.is_integrated { 0u8 } else { 1u8 }
-            } else if c.info.is_integrated {
-                1u8
-            } else {
-                0u8
-            };
-            // Prefer smaller dedicated VRAM when preferring iGPU, larger when preferring dGPU
-            let vram_tie = if config.prefer_integrated_gpu {
-                c.info.dedicated_vram_mb
-            } else {
-                u64::MAX - c.info.dedicated_vram_mb
-            };
-            (sw_rank, igpu_rank, vram_tie)
-        });
+        // 3. Fall back to software (WARP) only when allowed.
+        if config.allow_warp_fallback {
+            return Ok(0);
+        }
 
-        Ok(ranked.remove(0))
+        Err(CoreError::RenderBackend(
+            "No hardware DXGI adapter available and WARP fallback is disabled".to_string(),
+        ))
+    }
+
+    fn pick_adapter(
+        mut candidates: Vec<EnumeratedAdapter>,
+        config: &GpuDeviceConfig,
+    ) -> CoreResult<EnumeratedAdapter> {
+        let infos: Vec<GpuAdapterInfo> = candidates.iter().map(|c| c.info.clone()).collect();
+        let chosen_idx = pick_adapter_index(&infos, config)?;
+        Ok(candidates.swap_remove(chosen_idx))
     }
 
     fn try_create_d3d11_device(
@@ -450,6 +437,63 @@ mod win_impl {
 
         fn active_backend(&self) -> ActiveRenderBackend {
             ActiveRenderBackend::D3d11
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample_adapter(
+            name: &str,
+            luid_low: u32,
+            is_integrated: bool,
+            is_software: bool,
+            vram_mb: u64,
+        ) -> GpuAdapterInfo {
+            GpuAdapterInfo {
+                name: name.to_string(),
+                vendor_id: 0x10DE,
+                device_id: luid_low,
+                luid_low,
+                luid_high: 0,
+                is_integrated,
+                is_software,
+                dedicated_vram_mb: vram_mb,
+                shared_system_mb: 8192,
+            }
+        }
+
+        #[test]
+        fn pick_adapter_uses_dxgi_default_order_and_skips_software() {
+            let warp = sample_adapter("Microsoft Basic Render Driver", 1, false, true, 0);
+            let dgpu = sample_adapter("NVIDIA GeForce RTX", 2, false, false, 8192);
+            let igpu = sample_adapter("Intel(R) Graphics", 3, true, false, 128);
+
+            // Default config skips WARP and picks first hardware adapter (dgpu) without favoring igpu.
+            let cfg = GpuDeviceConfig::default();
+            assert_eq!(
+                pick_adapter_index(&[warp.clone(), dgpu.clone(), igpu.clone()], &cfg).unwrap(),
+                1
+            );
+
+            // LUID override selects igpu when explicitly requested.
+            let luid_cfg = GpuDeviceConfig {
+                preferred_adapter_luid: Some((3, 0)),
+                ..GpuDeviceConfig::default()
+            };
+            assert_eq!(
+                pick_adapter_index(&[warp.clone(), dgpu, igpu], &luid_cfg).unwrap(),
+                2
+            );
+
+            // Software-only fails unless allow_warp_fallback is true.
+            assert!(pick_adapter_index(std::slice::from_ref(&warp), &cfg).is_err());
+            let warp_cfg = GpuDeviceConfig {
+                allow_warp_fallback: true,
+                ..GpuDeviceConfig::default()
+            };
+            assert_eq!(pick_adapter_index(&[warp], &warp_cfg).unwrap(), 0);
         }
     }
 }

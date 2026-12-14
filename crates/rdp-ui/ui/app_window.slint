@@ -202,7 +202,6 @@ export component AppWindow inherits Window {
     in-out property <string> log-file-path: "";
 
     // Settings state
-    in-out property <bool> prefer-igpu: true;
     in-out property <bool> default-enable-egfx: true;
     in-out property <bool> default-prefer-hw-decode: true;
     in-out property <bool> default-accept-invalid-certs: true;
@@ -637,7 +636,6 @@ export component AppWindow inherits Window {
                     dark-theme <=> root.dark-theme;
                     compact-rail <=> root.rail-collapsed;
                     default-backend <=> root.render-backend;
-                    prefer-igpu <=> root.prefer-igpu;
                     default-scale-mode <=> root.scale-mode;
                     default-enable-egfx <=> root.default-enable-egfx;
                     default-prefer-hw-decode <=> root.default-prefer-hw-decode;

@@ -731,7 +731,6 @@ fn main() -> Result<()> {
     let shared_d3d11 = {
         let probe = Win32ViewportPresenter::new(GpuDeviceConfig {
             backend: saved_settings.default_backend,
-            prefer_integrated_gpu: saved_settings.prefer_igpu,
             ..GpuDeviceConfig::default()
         });
         ui.set_render_backend(saved_settings.default_backend);

@@ -384,7 +384,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
     struct BgraIntermediate {
         width: u32,
         height: u32,
-        _tex: ID3D11Texture2D,
+        tex: ID3D11Texture2D,
         rtv: ID3D11RenderTargetView,
         srv: ID3D11ShaderResourceView,
     }
@@ -396,15 +396,6 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
         avc_out_h: u32,
         avc_half_w: u32,
         avc_quarter_w: u32,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum LastPresentedSource {
-        BgraUpload,
-        Nv12Upload,
-        GpuNv12Copy(u32, u32),
-        GpuBgraCopy(u32, u32),
-        GpuAvc444(u32, u32),
     }
 
     pub struct D3d11Presenter {
@@ -439,16 +430,14 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
         cb_avc444: ID3D11Buffer,
         last_avc444_params: Option<Avc444Params>,
 
-        bgra_upload: Option<TexWithSrv>,
         nv12_y_upload: Option<TexWithSrv>,
         nv12_uv_upload: Option<TexWithSrv>,
         gpu_nv12_copy: Option<Nv12CopyTarget>,
         gpu_nv12_copy_aux: Option<Nv12CopyTarget>,
         gpu_bgra_copy: Option<TexWithSrv>,
         avc444_target: Option<Avc444Target>,
-        avc444_bgra_target: Option<BgraIntermediate>,
+        composed_bgra: Option<BgraIntermediate>,
         nv12_srv_cache: HashMap<(usize, u32), (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
-        last_source: Option<LastPresentedSource>,
     }
 
     impl D3d11Presenter {
@@ -610,16 +599,14 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                 blend_gb,
                 cb_avc444,
                 last_avc444_params: None,
-                bgra_upload: None,
                 nv12_y_upload: None,
                 nv12_uv_upload: None,
                 gpu_nv12_copy: None,
                 gpu_nv12_copy_aux: None,
                 gpu_bgra_copy: None,
                 avc444_target: None,
-                avc444_bgra_target: None,
+                composed_bgra: None,
                 nv12_srv_cache: HashMap::new(),
-                last_source: None,
             };
             presenter.recreate_rtv()?;
             Ok(presenter)
@@ -1035,59 +1022,41 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
         }
 
         pub fn redraw(&mut self, scale_mode: ScaleMode) -> CoreResult<()> {
-            match self.last_source {
-                Some(LastPresentedSource::BgraUpload) => {
-                    if let Some(up) = &self.bgra_upload {
-                        return self.draw_and_present(
-                            up.width,
-                            up.height,
-                            scale_mode,
-                            &self.ps_bgra,
-                            &[Some(up.srv.clone())],
-                        );
-                    }
-                }
-                Some(LastPresentedSource::Nv12Upload) => {
-                    if let (Some(y), Some(uv)) = (&self.nv12_y_upload, &self.nv12_uv_upload) {
-                        return self.draw_and_present(
-                            y.width,
-                            y.height,
-                            scale_mode,
-                            &self.ps_nv12,
-                            &[Some(y.srv.clone()), Some(uv.srv.clone())],
-                        );
-                    }
-                }
-                Some(LastPresentedSource::GpuNv12Copy(w, h)) => {
-                    if let Some(cp) = &self.gpu_nv12_copy {
-                        return self.draw_and_present(
-                            w,
-                            h,
-                            scale_mode,
-                            &self.ps_nv12,
-                            &[Some(cp.y_srv.clone()), Some(cp.uv_srv.clone())],
-                        );
-                    }
-                }
-                Some(LastPresentedSource::GpuBgraCopy(w, h)) => {
-                    if let Some(cp) = &self.gpu_bgra_copy {
-                        return self.draw_and_present(
-                            w,
-                            h,
-                            scale_mode,
-                            &self.ps_bgra,
-                            &[Some(cp.srv.clone())],
-                        );
-                    }
-                }
-                Some(LastPresentedSource::GpuAvc444(w, h)) => {
-                    if self.avc444_target.is_some() {
-                        return self.present_avc444_display(w, h, scale_mode, None);
-                    }
-                }
-                None => {}
+            if let Some(bgra) = &self.composed_bgra {
+                return self.draw_and_present(
+                    bgra.width,
+                    bgra.height,
+                    scale_mode,
+                    &self.ps_bgra,
+                    &[Some(bgra.srv.clone())],
+                );
             }
             Ok(())
+        }
+
+        fn present_composed_bgra(
+            &self,
+            src_w: u32,
+            src_h: u32,
+            scale_mode: ScaleMode,
+            dirty_rects: Option<&[DirtyRect]>,
+        ) -> CoreResult<()> {
+            let srv = self
+                .composed_bgra
+                .as_ref()
+                .ok_or_else(|| {
+                    CoreError::RenderBackend("composed_bgra is not initialized".to_string())
+                })?
+                .srv
+                .clone();
+            self.draw_and_present_with_dirty(
+                src_w,
+                src_h,
+                scale_mode,
+                &self.ps_bgra,
+                &[Some(srv)],
+                dirty_rects,
+            )
         }
 
         pub fn present_batch(
@@ -1103,207 +1072,45 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             }
 
             let mut total = 0usize;
-            let mut pending_avc444: Option<(u32, u32, Vec<DirtyRect>)> = None;
-            let mut pending_bgra: Option<(u32, u32, ID3D11ShaderResourceView, Vec<DirtyRect>)> =
-                None;
+            let mut pending: Option<(u32, u32, Vec<DirtyRect>)> = None;
 
             for surface in surfaces {
-                match surface {
-                    FrameSurface::D3d11Avc444 {
-                        width,
-                        height,
-                        layout,
-                        main,
-                        aux,
-                    } => {
-                        if let Some((bw, bh, srv, dirty)) = pending_bgra.take() {
-                            self.last_source = Some(LastPresentedSource::BgraUpload);
-                            self.draw_and_present_with_dirty(
-                                bw,
-                                bh,
-                                scale_mode,
-                                &self.ps_bgra,
-                                &[Some(srv)],
-                                Some(&dirty),
-                            )?;
-                        }
-                        if let Some((aw, ah, _)) = &pending_avc444
-                            && (*aw != *width || *ah != *height)
-                        {
-                            let (aw, ah, dirty) = pending_avc444.take().unwrap();
-                            self.last_source = Some(LastPresentedSource::GpuAvc444(aw, ah));
-                            self.present_avc444_display(aw, ah, scale_mode, Some(&dirty))?;
-                        }
-                        let dirty =
-                            self.update_avc444_target(*width, *height, *layout, main, aux)?;
-                        total += dirty.len().max(1);
-                        match &mut pending_avc444 {
-                            Some((_, _, acc)) => push_and_cap_dirty_rects(acc, &dirty, 64),
-                            None => {
-                                let mut acc = Vec::new();
-                                push_and_cap_dirty_rects(&mut acc, &dirty, 64);
-                                pending_avc444 = Some((*width, *height, acc));
-                            }
-                        }
-                    }
-                    FrameSurface::BgraDirty {
-                        width,
-                        height,
-                        stride,
-                        data,
-                        dirty_rects,
-                    } => {
-                        if let Some((aw, ah, dirty)) = pending_avc444.take() {
-                            self.last_source = Some(LastPresentedSource::GpuAvc444(aw, ah));
-                            self.present_avc444_display(aw, ah, scale_mode, Some(&dirty))?;
-                        }
-                        if let Some((bw, bh, _, _)) = &pending_bgra
-                            && (*bw != *width || *bh != *height)
-                        {
-                            let (bw, bh, srv, dirty) = pending_bgra.take().unwrap();
-                            self.last_source = Some(LastPresentedSource::BgraUpload);
-                            self.draw_and_present_with_dirty(
-                                bw,
-                                bh,
-                                scale_mode,
-                                &self.ps_bgra,
-                                &[Some(srv)],
-                                Some(&dirty),
-                            )?;
-                        }
-                        let (srv, dirty) =
-                            self.upload_bgra_dirty(*width, *height, *stride, data, dirty_rects)?;
-                        total += dirty.len();
-                        match &mut pending_bgra {
-                            Some((_, _, _, acc)) => push_and_cap_dirty_rects(acc, &dirty, 64),
-                            None => {
-                                let mut acc = Vec::new();
-                                push_and_cap_dirty_rects(&mut acc, &dirty, 64);
-                                pending_bgra = Some((*width, *height, srv, acc));
-                            }
-                        }
-                    }
-                    FrameSurface::BgraPatches {
-                        width,
-                        height,
-                        patches,
-                    } => {
-                        if let Some((aw, ah, dirty)) = pending_avc444.take() {
-                            self.last_source = Some(LastPresentedSource::GpuAvc444(aw, ah));
-                            self.present_avc444_display(aw, ah, scale_mode, Some(&dirty))?;
-                        }
-                        if let Some((bw, bh, _, _)) = &pending_bgra
-                            && (*bw != *width || *bh != *height)
-                        {
-                            let (bw, bh, srv, dirty) = pending_bgra.take().unwrap();
-                            self.last_source = Some(LastPresentedSource::BgraUpload);
-                            self.draw_and_present_with_dirty(
-                                bw,
-                                bh,
-                                scale_mode,
-                                &self.ps_bgra,
-                                &[Some(srv)],
-                                Some(&dirty),
-                            )?;
-                        }
-                        let Some((srv, dirty)) =
-                            self.upload_bgra_patches(*width, *height, patches)?
-                        else {
-                            continue;
-                        };
-                        total += dirty.len();
-                        match &mut pending_bgra {
-                            Some((_, _, _, acc)) => push_and_cap_dirty_rects(acc, &dirty, 64),
-                            None => {
-                                let mut acc = Vec::new();
-                                push_and_cap_dirty_rects(&mut acc, &dirty, 64);
-                                pending_bgra = Some((*width, *height, srv, acc));
-                            }
-                        }
-                    }
-                    other => {
-                        if let Some((aw, ah, dirty)) = pending_avc444.take() {
-                            self.last_source = Some(LastPresentedSource::GpuAvc444(aw, ah));
-                            self.present_avc444_display(aw, ah, scale_mode, Some(&dirty))?;
-                        }
-                        if let Some((bw, bh, srv, dirty)) = pending_bgra.take() {
-                            self.last_source = Some(LastPresentedSource::BgraUpload);
-                            self.draw_and_present_with_dirty(
-                                bw,
-                                bh,
-                                scale_mode,
-                                &self.ps_bgra,
-                                &[Some(srv)],
-                                Some(&dirty),
-                            )?;
-                        }
-                        total += self.present(other, scale_mode)?;
+                let Some((w, h, dirty)) = self.compose_surface_to_composed_bgra(surface)? else {
+                    continue;
+                };
+                total += dirty.len().max(1);
+
+                if let Some((pw, ph, _)) = &pending
+                    && (*pw != w || *ph != h)
+                {
+                    let (pw, ph, pdirty) = pending.take().unwrap();
+                    self.present_composed_bgra(pw, ph, scale_mode, Some(&pdirty))?;
+                }
+
+                match &mut pending {
+                    Some((_, _, acc)) => push_and_cap_dirty_rects(acc, &dirty, 64),
+                    None => {
+                        let mut acc = Vec::new();
+                        push_and_cap_dirty_rects(&mut acc, &dirty, 64);
+                        pending = Some((w, h, acc));
                     }
                 }
             }
 
-            if let Some((aw, ah, dirty)) = pending_avc444 {
-                self.last_source = Some(LastPresentedSource::GpuAvc444(aw, ah));
-                self.present_avc444_display(aw, ah, scale_mode, Some(&dirty))?;
-            }
-            if let Some((bw, bh, srv, dirty)) = pending_bgra {
-                self.last_source = Some(LastPresentedSource::BgraUpload);
-                self.draw_and_present_with_dirty(
-                    bw,
-                    bh,
-                    scale_mode,
-                    &self.ps_bgra,
-                    &[Some(srv)],
-                    Some(&dirty),
-                )?;
+            if let Some((pw, ph, pdirty)) = pending {
+                self.present_composed_bgra(pw, ph, scale_mode, Some(&pdirty))?;
             }
 
             Ok(total)
         }
 
-        /// Updates persistent GPU targets (`avc444_target` / `bgra_upload`) while the viewport is
-        /// hidden so `redraw()` displays an up-to-date frame as soon as the window becomes visible.
+        /// Updates the persistent `composed_bgra` canvas (and `avc444_target`) while the viewport
+        /// is hidden so `redraw()` displays an up-to-date frame as soon as the window becomes visible.
         pub fn update_hidden_batch(&mut self, surfaces: &[FrameSurface]) -> CoreResult<usize> {
             let mut total = 0usize;
             for surface in surfaces {
-                match surface {
-                    FrameSurface::D3d11Avc444 {
-                        width,
-                        height,
-                        layout,
-                        main,
-                        aux,
-                    } => {
-                        let dirty =
-                            self.update_avc444_target(*width, *height, *layout, main, aux)?;
-                        self.last_source = Some(LastPresentedSource::GpuAvc444(*width, *height));
-                        total += dirty.len().max(1);
-                    }
-                    FrameSurface::BgraDirty {
-                        width,
-                        height,
-                        stride,
-                        data,
-                        dirty_rects,
-                    } => {
-                        let (_, dirty) =
-                            self.upload_bgra_dirty(*width, *height, *stride, data, dirty_rects)?;
-                        self.last_source = Some(LastPresentedSource::BgraUpload);
-                        total += dirty.len();
-                    }
-                    FrameSurface::BgraPatches {
-                        width,
-                        height,
-                        patches,
-                    } => {
-                        if let Some((_, dirty)) =
-                            self.upload_bgra_patches(*width, *height, patches)?
-                        {
-                            self.last_source = Some(LastPresentedSource::BgraUpload);
-                            total += dirty.len();
-                        }
-                    }
-                    _ => {}
+                if let Some((_, _, dirty)) = self.compose_surface_to_composed_bgra(surface)? {
+                    total += dirty.len().max(1);
                 }
             }
             Ok(total)
@@ -1316,7 +1123,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             stride: u32,
             data: &[u8],
             dirty_rects: &[DirtyRect],
-        ) -> CoreResult<(ID3D11ShaderResourceView, Vec<DirtyRect>)> {
+        ) -> CoreResult<Vec<DirtyRect>> {
             if width == 0 || height == 0 {
                 return Err(CoreError::InvalidArgument(
                     "BgraDirty frame dimensions must be non-zero".to_string(),
@@ -1328,17 +1135,17 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     "BgraDirty stride ({stride}) < width * 4 ({min_stride})"
                 )));
             }
-            let upload = Self::ensure_tex_with_srv(
-                &self.device,
-                &mut self.bgra_upload,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            )?;
-            let srv = upload.srv.clone();
-            let tex = upload.tex.clone();
+            let (tex, newly_created) = {
+                let (bgra, newly_created) = Self::ensure_composed_bgra(
+                    &self.device,
+                    &mut self.composed_bgra,
+                    width,
+                    height,
+                )?;
+                (bgra.tex.clone(), newly_created)
+            };
             let stride_usize = stride as usize;
-            let rects_to_upload: Vec<DirtyRect> = if dirty_rects.is_empty() {
+            let rects_to_upload: Vec<DirtyRect> = if dirty_rects.is_empty() || newly_created {
                 vec![DirtyRect::full(width, height)]
             } else {
                 dirty_rects
@@ -1379,7 +1186,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     );
                 }
             }
-            Ok((srv, rects_to_upload))
+            Ok(rects_to_upload)
         }
 
         fn upload_bgra_patches(
@@ -1387,7 +1194,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             width: u32,
             height: u32,
             patches: &[rdp_core::BgraPatch],
-        ) -> CoreResult<Option<(ID3D11ShaderResourceView, Vec<DirtyRect>)>> {
+        ) -> CoreResult<Option<Vec<DirtyRect>>> {
             if width == 0 || height == 0 {
                 return Err(CoreError::InvalidArgument(
                     "BgraPatches frame dimensions must be non-zero".to_string(),
@@ -1396,15 +1203,23 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             if patches.is_empty() {
                 return Ok(None);
             }
-            let upload = Self::ensure_tex_with_srv(
-                &self.device,
-                &mut self.bgra_upload,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            )?;
-            let srv = upload.srv.clone();
-            let tex = upload.tex.clone();
+            let (tex, newly_created) = {
+                let (bgra, newly_created) = Self::ensure_composed_bgra(
+                    &self.device,
+                    &mut self.composed_bgra,
+                    width,
+                    height,
+                )?;
+                (bgra.tex.clone(), newly_created)
+            };
+            if newly_created {
+                let clear = [0.0f32, 0.0f32, 0.0f32, 1.0f32];
+                if let Some(bgra) = &self.composed_bgra {
+                    unsafe {
+                        self.context.ClearRenderTargetView(&bgra.rtv, &clear);
+                    }
+                }
+            }
             let mut uploaded_rects = Vec::with_capacity(patches.len());
             for patch in patches {
                 let r = patch.rect.clamp(width, height);
@@ -1456,14 +1271,46 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             if uploaded_rects.is_empty() {
                 return Ok(None);
             }
-            Ok(Some((srv, uploaded_rects)))
+            Ok(Some(uploaded_rects))
         }
 
-        pub fn present(
+        fn render_to_composed_bgra(
+            &self,
+            src_w: u32,
+            src_h: u32,
+            ps: &ID3D11PixelShader,
+            srvs: &[Option<ID3D11ShaderResourceView>],
+            bgra_rtv: &ID3D11RenderTargetView,
+            scissors: &[RECT],
+        ) {
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: src_w as f32,
+                Height: src_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(bgra_rtv.clone())]), None);
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.PSSetShader(ps, None);
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler_point.clone())]));
+                self.context.PSSetShaderResources(0, Some(srvs));
+            }
+            self.draw_rect_batch(src_w, src_h, scissors);
+            unsafe {
+                let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                self.context.PSSetShaderResources(0, Some(&nulls));
+            }
+        }
+
+        fn compose_surface_to_composed_bgra(
             &mut self,
             surface: &FrameSurface,
-            scale_mode: ScaleMode,
-        ) -> CoreResult<usize> {
+        ) -> CoreResult<Option<(u32, u32, Vec<DirtyRect>)>> {
             match surface {
                 FrameSurface::BgraDirty {
                     width,
@@ -1472,89 +1319,12 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     data,
                     dirty_rects,
                 } => {
-                    if *width == 0 || *height == 0 {
-                        return Err(CoreError::InvalidArgument(
-                            "BgraDirty frame dimensions must be non-zero".to_string(),
-                        ));
+                    let rects =
+                        self.upload_bgra_dirty(*width, *height, *stride, data, dirty_rects)?;
+                    if rects.is_empty() {
+                        return Ok(None);
                     }
-                    let min_stride = width.saturating_mul(4);
-                    if *stride < min_stride {
-                        return Err(CoreError::InvalidArgument(format!(
-                            "BgraDirty stride ({stride}) < width * 4 ({min_stride})"
-                        )));
-                    }
-
-                    let recreated = match &self.bgra_upload {
-                        Some(t) => t.width != *width || t.height != *height,
-                        None => true,
-                    };
-                    let upload = Self::ensure_tex_with_srv(
-                        &self.device,
-                        &mut self.bgra_upload,
-                        *width,
-                        *height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                    )?;
-                    let srv = upload.srv.clone();
-                    let tex = upload.tex.clone();
-
-                    let rects_to_upload: Vec<DirtyRect> = if dirty_rects.is_empty() || recreated {
-                        vec![DirtyRect::full(*width, *height)]
-                    } else {
-                        dirty_rects
-                            .iter()
-                            .map(|r| r.clamp(*width, *height))
-                            .filter(|r| !r.is_empty())
-                            .collect()
-                    };
-                    if rects_to_upload.is_empty() {
-                        return Ok(0);
-                    }
-
-                    let stride_usize = *stride as usize;
-                    for r in &rects_to_upload {
-                        let start = (r.y as usize)
-                            .saturating_mul(stride_usize)
-                            .saturating_add((r.x as usize).saturating_mul(4));
-                        let needed = start
-                            .saturating_add(((r.height - 1) as usize).saturating_mul(stride_usize))
-                            .saturating_add((r.width as usize).saturating_mul(4));
-                        if needed > data.len() {
-                            return Err(CoreError::InvalidArgument(format!(
-                                "BgraDirty buffer too small for rect {r:?}: need {needed}, have {}",
-                                data.len()
-                            )));
-                        }
-                        let dst_box = D3D11_BOX {
-                            left: r.x,
-                            top: r.y,
-                            front: 0,
-                            right: r.x + r.width,
-                            bottom: r.y + r.height,
-                            back: 1,
-                        };
-                        unsafe {
-                            self.context.UpdateSubresource(
-                                &tex,
-                                0,
-                                Some(&dst_box),
-                                data.as_ptr().add(start) as *const c_void,
-                                *stride,
-                                0,
-                            );
-                        }
-                    }
-
-                    self.last_source = Some(LastPresentedSource::BgraUpload);
-                    self.draw_and_present_with_dirty(
-                        *width,
-                        *height,
-                        scale_mode,
-                        &self.ps_bgra,
-                        &[Some(srv)],
-                        Some(&rects_to_upload),
-                    )?;
-                    Ok(rects_to_upload.len())
+                    Ok(Some((*width, *height, rects)))
                 }
 
                 FrameSurface::BgraPatches {
@@ -1562,89 +1332,10 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     height,
                     patches,
                 } => {
-                    if *width == 0 || *height == 0 {
-                        return Err(CoreError::InvalidArgument(
-                            "BgraPatches frame dimensions must be non-zero".to_string(),
-                        ));
-                    }
-                    if patches.is_empty() {
-                        return Ok(0);
-                    }
-
-                    let upload = Self::ensure_tex_with_srv(
-                        &self.device,
-                        &mut self.bgra_upload,
-                        *width,
-                        *height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                    )?;
-                    let srv = upload.srv.clone();
-                    let tex = upload.tex.clone();
-
-                    let mut uploaded_rects = Vec::with_capacity(patches.len());
-                    for patch in patches {
-                        let r = patch.rect.clamp(*width, *height);
-                        if r.is_empty() {
-                            continue;
-                        }
-                        let min_stride = r.width.saturating_mul(4);
-                        if patch.stride < min_stride {
-                            return Err(CoreError::InvalidArgument(format!(
-                                "BgraPatch stride ({}) < rect width * 4 ({min_stride})",
-                                patch.stride
-                            )));
-                        }
-                        let stride_usize = patch.stride as usize;
-                        let dx = r.x.saturating_sub(patch.rect.x) as usize;
-                        let dy = r.y.saturating_sub(patch.rect.y) as usize;
-                        let start = dy
-                            .saturating_mul(stride_usize)
-                            .saturating_add(dx.saturating_mul(4));
-                        let needed = start
-                            .saturating_add(((r.height - 1) as usize).saturating_mul(stride_usize))
-                            .saturating_add((r.width as usize).saturating_mul(4));
-                        if needed > patch.data.len() {
-                            return Err(CoreError::InvalidArgument(format!(
-                                "BgraPatch buffer too small for rect {r:?}: need {needed}, have {}",
-                                patch.data.len()
-                            )));
-                        }
-                        let dst_box = D3D11_BOX {
-                            left: r.x,
-                            top: r.y,
-                            front: 0,
-                            right: r.x + r.width,
-                            bottom: r.y + r.height,
-                            back: 1,
-                        };
-                        unsafe {
-                            self.context.UpdateSubresource(
-                                &tex,
-                                0,
-                                Some(&dst_box),
-                                patch.data.as_ptr().add(start) as *const c_void,
-                                patch.stride,
-                                0,
-                            );
-                        }
-                        uploaded_rects.push(r);
-                    }
-
-                    if uploaded_rects.is_empty() {
-                        return Ok(0);
-                    }
-
-                    let uploaded_count = uploaded_rects.len();
-                    self.last_source = Some(LastPresentedSource::BgraUpload);
-                    self.draw_and_present_with_dirty(
-                        *width,
-                        *height,
-                        scale_mode,
-                        &self.ps_bgra,
-                        &[Some(srv)],
-                        Some(&uploaded_rects),
-                    )?;
-                    Ok(uploaded_count)
+                    let Some(rects) = self.upload_bgra_patches(*width, *height, patches)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some((*width, *height, rects)))
                 }
 
                 FrameSurface::Nv12 {
@@ -1718,15 +1409,24 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                         uv_up.srv.clone()
                     };
 
-                    self.last_source = Some(LastPresentedSource::Nv12Upload);
-                    self.draw_and_present(
+                    let bgra_rtv = Self::ensure_composed_bgra(
+                        &self.device,
+                        &mut self.composed_bgra,
                         *width,
                         *height,
-                        scale_mode,
+                    )?
+                    .0
+                    .rtv
+                    .clone();
+                    self.render_to_composed_bgra(
+                        *width,
+                        *height,
                         &self.ps_nv12,
                         &[Some(y_srv), Some(uv_srv)],
-                    )?;
-                    Ok(1)
+                        &bgra_rtv,
+                        &[],
+                    );
+                    Ok(Some((*width, *height, vec![DirtyRect::full(*width, *height)])))
                 }
 
                 FrameSurface::D3d11Texture {
@@ -1754,6 +1454,16 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     let has_srv_bind =
                         (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
 
+                    let bgra_rtv = Self::ensure_composed_bgra(
+                        &self.device,
+                        &mut self.composed_bgra,
+                        src_w,
+                        src_h,
+                    )?
+                    .0
+                    .rtv
+                    .clone();
+
                     if desc.Format == DXGI_FORMAT_NV12 {
                         if has_srv_bind {
                             let (y_srv, uv_srv) = self.get_or_create_nv12_srvs(
@@ -1766,14 +1476,14 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                             } else {
                                 &self.ps_nv12
                             };
-                            self.last_source = None;
-                            self.draw_and_present(
+                            self.render_to_composed_bgra(
                                 src_w,
                                 src_h,
-                                scale_mode,
                                 ps,
                                 &[Some(y_srv), Some(uv_srv)],
-                            )?;
+                                &bgra_rtv,
+                                &[],
+                            );
                         } else {
                             // GPU-to-GPU copy from D3D11VA decode-only surface (zero CPU readback).
                             let (y_srv, uv_srv) = {
@@ -1797,14 +1507,14 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                                 }
                                 (copy_target.y_srv.clone(), copy_target.uv_srv.clone())
                             };
-                            self.last_source = Some(LastPresentedSource::GpuNv12Copy(src_w, src_h));
-                            self.draw_and_present(
+                            self.render_to_composed_bgra(
                                 src_w,
                                 src_h,
-                                scale_mode,
                                 &self.ps_nv12,
                                 &[Some(y_srv), Some(uv_srv)],
-                            )?;
+                                &bgra_rtv,
+                                &[],
+                            );
                         }
                     } else if has_srv_bind {
                         let srv_desc = if desc.ArraySize > 1 {
@@ -1847,8 +1557,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                         } else {
                             &self.ps_bgra
                         };
-                        self.last_source = None;
-                        self.draw_and_present(src_w, src_h, scale_mode, ps, &[srv])?;
+                        self.render_to_composed_bgra(src_w, src_h, ps, &[srv], &bgra_rtv, &[]);
                     } else {
                         let srv = {
                             let copy_target = Self::ensure_tex_with_srv(
@@ -1872,11 +1581,17 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                             }
                             copy_target.srv.clone()
                         };
-                        self.last_source = Some(LastPresentedSource::GpuBgraCopy(src_w, src_h));
-                        self.draw_and_present(src_w, src_h, scale_mode, &self.ps_bgra, &[Some(srv)])?;
+                        self.render_to_composed_bgra(
+                            src_w,
+                            src_h,
+                            &self.ps_bgra,
+                            &[Some(srv)],
+                            &bgra_rtv,
+                            &[],
+                        );
                     }
 
-                    Ok(1)
+                    Ok(Some((src_w, src_h, vec![DirtyRect::full(src_w, src_h)])))
                 }
 
                 FrameSurface::D3d11Avc444 {
@@ -1888,13 +1603,25 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                 } => {
                     let all_dirty =
                         self.update_avc444_target(*width, *height, *layout, main, aux)?;
-                    self.last_source = Some(LastPresentedSource::GpuAvc444(*width, *height));
-                    self.present_avc444_display(*width, *height, scale_mode, Some(&all_dirty))?;
-                    Ok(all_dirty.len().max(1))
+                    self.compose_avc444_to_bgra(*width, *height, Some(&all_dirty))?;
+                    Ok(Some((*width, *height, all_dirty)))
                 }
 
-                FrameSurface::DibDirty { .. } => Ok(0),
+                FrameSurface::DibDirty { .. } => Ok(None),
             }
+        }
+
+        pub fn present(
+            &mut self,
+            surface: &FrameSurface,
+            scale_mode: ScaleMode,
+        ) -> CoreResult<usize> {
+            let Some((w, h, dirty)) = self.compose_surface_to_composed_bgra(surface)? else {
+                return Ok(0);
+            };
+            let count = dirty.len().max(1);
+            self.present_composed_bgra(w, h, scale_mode, Some(&dirty))?;
+            Ok(count)
         }
     }
 
@@ -2465,7 +2192,7 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             Ok(pair)
         }
 
-        fn ensure_avc444_bgra_target<'a>(
+        fn ensure_composed_bgra<'a>(
             device: &ID3D11Device,
             slot: &'a mut Option<BgraIntermediate>,
             width: u32,
@@ -2497,24 +2224,24 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     device
                         .CreateTexture2D(&desc, None, Some(&mut tex))
                         .map_err(|e| {
-                            CoreError::RenderBackend(format!("CreateTexture2D(avc444_bgra): {e}"))
+                            CoreError::RenderBackend(format!("CreateTexture2D(composed_bgra): {e}"))
                         })?;
                     let t = tex.as_ref().unwrap();
                     device
                         .CreateRenderTargetView(t, None, Some(&mut rtv))
                         .map_err(|e| {
-                            CoreError::RenderBackend(format!("CreateRTV(avc444_bgra): {e}"))
+                            CoreError::RenderBackend(format!("CreateRTV(composed_bgra): {e}"))
                         })?;
                     device
                         .CreateShaderResourceView(t, None, Some(&mut srv))
                         .map_err(|e| {
-                            CoreError::RenderBackend(format!("CreateSRV(avc444_bgra): {e}"))
+                            CoreError::RenderBackend(format!("CreateSRV(composed_bgra): {e}"))
                         })?;
                 }
                 *slot = Some(BgraIntermediate {
                     width,
                     height,
-                    _tex: tex.unwrap(),
+                    tex: tex.unwrap(),
                     rtv: rtv.unwrap(),
                     srv: srv.unwrap(),
                 });
@@ -2522,11 +2249,10 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
             Ok((slot.as_ref().unwrap(), needs_new))
         }
 
-        fn present_avc444_display(
+        fn compose_avc444_to_bgra(
             &mut self,
             src_w: u32,
             src_h: u32,
-            scale_mode: ScaleMode,
             dirty_rects: Option<&[DirtyRect]>,
         ) -> CoreResult<()> {
             let target_srv = self
@@ -2549,37 +2275,16 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                     .PSSetConstantBuffers(0, Some(&[Some(self.cb_avc444.clone())]));
             }
 
-            let (vp_w, vp_h) = self.swapchain_size;
-            let dst = compute_dest_rect(vp_w, vp_h, src_w, src_h, scale_mode);
-            if dst.width == src_w && dst.height == src_h {
-                return self.draw_and_present_with_dirty(
-                    src_w,
-                    src_h,
-                    scale_mode,
-                    &self.ps_avc444_display,
-                    &[Some(target_srv)],
-                    dirty_rects,
-                );
-            }
-
-            let (bgra_rtv, bgra_srv, newly_created) = {
-                let (bgra, newly_created) = Self::ensure_avc444_bgra_target(
+            let (bgra_rtv, newly_created) = {
+                let (bgra, newly_created) = Self::ensure_composed_bgra(
                     &self.device,
-                    &mut self.avc444_bgra_target,
+                    &mut self.composed_bgra,
                     src_w,
                     src_h,
                 )?;
-                (bgra.rtv.clone(), bgra.srv.clone(), newly_created)
+                (bgra.rtv.clone(), newly_created)
             };
 
-            let vp = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: src_w as f32,
-                Height: src_h as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
             let scissors: Vec<RECT> = if !newly_created {
                 dirty_rects
                     .filter(|r| !r.is_empty())
@@ -2602,28 +2307,15 @@ VSOut vs_rect_instanced(VSInstIn inp, uint vid : SV_VertexID) {
                 Vec::new()
             };
 
-            unsafe {
-                self.context
-                    .OMSetRenderTargets(Some(&[Some(bgra_rtv)]), None);
-                self.context.RSSetViewports(Some(&[vp]));
-                self.context.PSSetShader(&self.ps_avc444_display, None);
-                self.context
-                    .PSSetShaderResources(0, Some(&[Some(target_srv)]));
-            }
-            self.draw_rect_batch(src_w, src_h, &scissors);
-            unsafe {
-                let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-                self.context.PSSetShaderResources(0, Some(&nulls));
-            }
-
-            self.draw_and_present_with_dirty(
+            self.render_to_composed_bgra(
                 src_w,
                 src_h,
-                scale_mode,
-                &self.ps_bgra,
-                &[Some(bgra_srv)],
-                dirty_rects,
-            )
+                &self.ps_avc444_display,
+                &[Some(target_srv)],
+                &bgra_rtv,
+                &scissors,
+            );
+            Ok(())
         }
     }
 

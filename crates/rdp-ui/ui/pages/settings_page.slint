@@ -44,7 +44,6 @@ export component SettingsPage inherits ScrollView {
     in-out property <bool> compact-rail: false;
 
     in-out property <int> default-backend: 0;       // 0=AutoD3d11, 1=ForceCpu
-    in-out property <bool> prefer-igpu: true;
     in-out property <int> default-scale-mode: 1;    // 0=Fit, 1=1:1, 2=Stretch
 
     in-out property <bool> default-enable-egfx: true;
@@ -130,17 +129,6 @@ export component SettingsPage inherits ScrollView {
                         root.backend-changed(idx);
                         root.settings-changed();
                     }
-                }
-            }
-
-            Rectangle { height: 1px; background: Theme.border-subtle; }
-
-            SettingRow {
-                title: "优先集成显卡 (iGPU)";
-                description: "避免唤醒高功耗独立显卡，降低待机与桌面远程功耗";
-                FluentToggle {
-                    checked <=> root.prefer-igpu;
-                    toggled => { root.settings-changed(); }
                 }
             }
 

@@ -11,9 +11,9 @@ use crate::surface::{DirtyRect, FrameSurface};
 /// User/configuration preference for how the RDP viewport is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum RenderBackend {
-    /// Prefer D3D11 hardware presentation (favoring integrated GPU) with automatic
-    /// seamless fallback to pure-CPU GDI/BitBlt presentation if D3D11 is unavailable
-    /// or encounters an unrecoverable device error.
+    /// Prefer D3D11 hardware presentation using the system default primary GPU with
+    /// automatic seamless fallback to pure-CPU GDI/BitBlt presentation if D3D11 is
+    /// unavailable or encounters an unrecoverable device error.
     #[default]
     AutoD3d11,
     /// Force pure-CPU presentation (zero GPU/D3D11 usage).
@@ -56,8 +56,6 @@ pub struct GpuAdapterInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDeviceConfig {
     pub backend: RenderBackend,
-    /// Prefer integrated GPU (iGPU) over discrete GPU to minimize idle power and PCIe wakeups.
-    pub prefer_integrated_gpu: bool,
     /// Create D3D11 device with `VIDEO_SUPPORT` and multithread protection so D3D11VA decoders
     /// can share the exact same `ID3D11Device` for zero-copy texture presentation.
     pub enable_video_support: bool,
@@ -72,7 +70,6 @@ impl Default for GpuDeviceConfig {
     fn default() -> Self {
         Self {
             backend: RenderBackend::AutoD3d11,
-            prefer_integrated_gpu: true,
             enable_video_support: true,
             allow_warp_fallback: false,
             preferred_adapter_luid: None,
