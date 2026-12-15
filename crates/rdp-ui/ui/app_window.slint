@@ -202,6 +202,7 @@ export component AppWindow inherits Window {
     in-out property <string> log-file-path: "";
 
     // Settings state
+    in-out property <int> keyboard-capture-mode: 0;
     in-out property <bool> default-enable-egfx: true;
     in-out property <bool> default-prefer-hw-decode: true;
     in-out property <bool> default-accept-invalid-certs: true;
@@ -637,6 +638,7 @@ export component AppWindow inherits Window {
                     compact-rail <=> root.rail-collapsed;
                     default-backend <=> root.render-backend;
                     default-scale-mode <=> root.scale-mode;
+                    keyboard-capture-mode <=> root.keyboard-capture-mode;
                     default-enable-egfx <=> root.default-enable-egfx;
                     default-prefer-hw-decode <=> root.default-prefer-hw-decode;
                     default-accept-invalid-certs <=> root.default-accept-invalid-certs;

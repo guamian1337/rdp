@@ -1,8 +1,9 @@
 //! Pure-Rust models, viewport coordinate conversion, and Slint bridge helpers.
 
 use rdp_core::{
-    ActiveRenderBackend, AppModuleId, AppProfile, FrameSurfaceKind, ModuleDescriptor,
-    RdpSessionConfig, RenderBackend, ResolutionMode, ScaleMode, SessionState, ViewportRect,
+    ActiveRenderBackend, AppModuleId, AppProfile, FrameSurfaceKind, KeyboardCaptureMode,
+    ModuleDescriptor, RdpSessionConfig, RenderBackend, ResolutionMode, ScaleMode, SessionState,
+    ViewportRect,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +112,8 @@ pub struct WorkbenchSettings {
     pub compact_rail: bool,
     pub default_backend: RenderBackend,
     pub default_scale_mode: ScaleMode,
+    #[serde(default)]
+    pub keyboard_capture_mode: KeyboardCaptureMode,
     pub default_enable_egfx: bool,
     pub default_prefer_hw_decode: bool,
     pub default_accept_invalid_certs: bool,
@@ -125,6 +128,7 @@ impl Default for WorkbenchSettings {
             compact_rail: false,
             default_backend: RenderBackend::AutoD3d11,
             default_scale_mode: ScaleMode::Original,
+            keyboard_capture_mode: KeyboardCaptureMode::RawInput,
             default_enable_egfx: true,
             default_prefer_hw_decode: true,
             default_accept_invalid_certs: true,
@@ -188,6 +192,22 @@ pub fn index_to_backend(idx: i32) -> RenderBackend {
     match idx {
         1 => RenderBackend::ForceCpu,
         _ => RenderBackend::AutoD3d11,
+    }
+}
+
+#[inline]
+pub fn keyboard_capture_mode_to_index(mode: KeyboardCaptureMode) -> i32 {
+    match mode {
+        KeyboardCaptureMode::RawInput => 0,
+        KeyboardCaptureMode::LegacyHook => 1,
+    }
+}
+
+#[inline]
+pub fn index_to_keyboard_capture_mode(idx: i32) -> KeyboardCaptureMode {
+    match idx {
+        1 => KeyboardCaptureMode::LegacyHook,
+        _ => KeyboardCaptureMode::RawInput,
     }
 }
 

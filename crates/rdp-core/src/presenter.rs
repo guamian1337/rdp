@@ -65,6 +65,20 @@ pub enum ScaleMode {
     Stretch,
 }
 
+/// Keyboard capture strategy for the Win32 child viewport HWND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum KeyboardCaptureMode {
+    /// Use `RegisterRawInputDevices(..., RIDEV_NOHOTKEYS)` + `WM_INPUT`.
+    /// Suppresses `Win` key and app hotkeys while bypassing local IME,
+    /// leaving OS-reserved switching (`Alt+Tab`, `Ctrl+Alt+Del`) to Windows.
+    #[default]
+    RawInput,
+    /// Unregister keyboard Raw Input (`RIDEV_REMOVE`) to clear the kernel
+    /// `pHidTable->dwFlags & 0x10` flag, and install a resident `WH_KEYBOARD_LL`
+    /// hook so `Win` and `Alt+Tab` can both be intercepted in-process.
+    LegacyHook,
+}
+
 /// How the remote desktop's server-side resolution is managed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ResolutionMode {

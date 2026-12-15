@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rdp_client::RdpClientRunner;
 use rdp_core::{
-    ActiveRenderBackend, AppModuleId, CoreError, FrameSurfaceKind, GpuDeviceConfig, PresentStats,
-    RawHwnd, RdpCommand, RdpEvent, RdpSessionConfig, RenderBackend, ResolutionMode, ScaleMode,
-    SessionMetrics, SessionState, ViewportPresenter, ViewportRect,
+    ActiveRenderBackend, AppModuleId, CoreError, FrameSurfaceKind, GpuDeviceConfig,
+    KeyboardCaptureMode, PresentStats, RawHwnd, RdpCommand, RdpEvent, RdpSessionConfig,
+    RenderBackend, ResolutionMode, ScaleMode, SessionMetrics, SessionState, ViewportPresenter,
+    ViewportRect,
 };
 use rdp_render::{SharedD3d11Device, Win32ViewportPresenter};
 use rdp_ui::{
@@ -105,6 +106,7 @@ struct SessionManager {
     viewport_visible: bool,
     default_backend: RenderBackend,
     default_scale_mode: ScaleMode,
+    keyboard_capture_mode: KeyboardCaptureMode,
     shared_d3d11: Option<SharedD3d11Device>,
 }
 
@@ -112,6 +114,7 @@ impl SessionManager {
     fn new(
         default_backend: RenderBackend,
         default_scale_mode: ScaleMode,
+        keyboard_capture_mode: KeyboardCaptureMode,
         shared_d3d11: Option<SharedD3d11Device>,
     ) -> Self {
         Self {
@@ -123,6 +126,7 @@ impl SessionManager {
             viewport_visible: false,
             default_backend,
             default_scale_mode,
+            keyboard_capture_mode,
             shared_d3d11,
         }
     }
@@ -185,6 +189,7 @@ impl SessionManager {
             self.shared_d3d11 = presenter_inner.shared_device();
         }
         presenter_inner.set_scale_mode(scale_mode);
+        presenter_inner.set_keyboard_capture_mode(self.keyboard_capture_mode);
 
         let runner = match RdpClientRunner::spawn() {
             Ok(r) => r,
@@ -745,6 +750,7 @@ fn main() -> Result<()> {
     let mgr = Rc::new(RefCell::new(SessionManager::new(
         saved_settings.default_backend,
         saved_settings.default_scale_mode,
+        saved_settings.keyboard_capture_mode,
         shared_d3d11,
     )));
     SESSION_MGR.with(|cell| {
@@ -915,14 +921,23 @@ fn main() -> Result<()> {
                 let mut m = mgr_ref.borrow_mut();
                 m.default_backend = settings.default_backend;
                 m.default_scale_mode = settings.default_scale_mode;
+                m.keyboard_capture_mode = settings.keyboard_capture_mode;
+                for sess in &mut m.sessions {
+                    if let Ok(mut p) = sess.presenter.lock() {
+                        p.set_keyboard_capture_mode(settings.keyboard_capture_mode);
+                    }
+                }
             }
             app_log(
                 &ui_weak,
                 "INFO",
                 "settings",
                 format!(
-                    "设置已更新并保存 · 默认后端 {:?}, 缩放 {:?}, EGFX={}",
-                    settings.default_backend, settings.default_scale_mode, settings.default_enable_egfx
+                    "设置已更新并保存 · 默认后端 {:?}, 缩放 {:?}, 键盘模式 {:?}, EGFX={}",
+                    settings.default_backend,
+                    settings.default_scale_mode,
+                    settings.keyboard_capture_mode,
+                    settings.default_enable_egfx
                 ),
             );
         });

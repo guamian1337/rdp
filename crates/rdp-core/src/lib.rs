@@ -18,8 +18,8 @@ pub use gpu::{
 };
 pub use module::{AppModuleId, AppProfile, ModuleDescriptor, default_modules};
 pub use presenter::{
-    InputCallback, InputEvent, MouseButton, PresentStats, RawHwnd, ResolutionMode, ScaleMode,
-    ViewportPresenter, ViewportRect,
+    InputCallback, InputEvent, KeyboardCaptureMode, MouseButton, PresentStats, RawHwnd,
+    ResolutionMode, ScaleMode, ViewportPresenter, ViewportRect,
 };
 pub use session::{
     PointerUpdate, RdpCommand, RdpEvent, RdpSessionConfig, SessionMetrics, SessionState,

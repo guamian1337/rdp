@@ -576,6 +576,9 @@ impl WorkbenchUi {
         self.window.set_rail_collapsed(settings.compact_rail);
         self.set_render_backend(settings.default_backend);
         self.set_scale_mode(settings.default_scale_mode);
+        self.window.set_keyboard_capture_mode(
+            models::keyboard_capture_mode_to_index(settings.keyboard_capture_mode),
+        );
         self.window
             .set_default_enable_egfx(settings.default_enable_egfx);
         self.window
@@ -596,6 +599,9 @@ impl WorkbenchUi {
             compact_rail: self.window.get_rail_collapsed(),
             default_backend: models::index_to_backend(self.window.get_render_backend()),
             default_scale_mode: models::index_to_scale_mode(self.window.get_scale_mode()),
+            keyboard_capture_mode: models::index_to_keyboard_capture_mode(
+                self.window.get_keyboard_capture_mode(),
+            ),
             default_enable_egfx: self.window.get_default_enable_egfx(),
             default_prefer_hw_decode: self.window.get_default_prefer_hw_decode(),
             default_accept_invalid_certs: self.window.get_default_accept_invalid_certs(),
@@ -785,6 +791,9 @@ impl WorkbenchUi {
                     compact_rail: win.get_rail_collapsed(),
                     default_backend: models::index_to_backend(win.get_render_backend()),
                     default_scale_mode: models::index_to_scale_mode(win.get_scale_mode()),
+                    keyboard_capture_mode: models::index_to_keyboard_capture_mode(
+                        win.get_keyboard_capture_mode(),
+                    ),
                     default_enable_egfx: win.get_default_enable_egfx(),
                     default_prefer_hw_decode: win.get_default_prefer_hw_decode(),
                     default_accept_invalid_certs: win.get_default_accept_invalid_certs(),

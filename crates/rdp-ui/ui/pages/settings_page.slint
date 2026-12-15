@@ -45,6 +45,7 @@ export component SettingsPage inherits ScrollView {
 
     in-out property <int> default-backend: 0;       // 0=AutoD3d11, 1=ForceCpu
     in-out property <int> default-scale-mode: 1;    // 0=Fit, 1=1:1, 2=Stretch
+    in-out property <int> keyboard-capture-mode: 0; // 0=RawInput, 1=LegacyHook
 
     in-out property <bool> default-enable-egfx: true;
     in-out property <bool> default-prefer-hw-decode: true;
@@ -145,6 +146,22 @@ export component SettingsPage inherits ScrollView {
                     compact: false;
                     selected(idx) => {
                         root.scale-mode-changed(idx);
+                        root.settings-changed();
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            SettingRow {
+                title: "键盘捕获模式";
+                description: "Raw Input 屏蔽 Win 键并绕开本地输入法；传统 Hook 会移除键盘 Raw Input 并可同时拦截 Alt+Tab";
+                SegmentedControl2 {
+                    option-0: "Raw Input";
+                    option-1: "传统 Hook";
+                    current-index <=> root.keyboard-capture-mode;
+                    compact: false;
+                    selected(idx) => {
                         root.settings-changed();
                     }
                 }

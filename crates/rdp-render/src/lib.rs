@@ -24,8 +24,8 @@ pub use nv12::nv12_to_bgra;
 pub use rdp_core::{
     ActiveRenderBackend, CoreError, CoreResult, D3d11DeviceHandle, D3d11DeviceProvider,
     FrameBytes, FrameSurface, GpuAdapterInfo, GpuDeviceConfig, InputCallback, InputEvent,
-    PointerUpdate, PresentStats, RawHwnd, RenderBackend, ScaleMode, SharedDibBuffer,
-    ViewportPresenter, ViewportRect,
+    KeyboardCaptureMode, PointerUpdate, PresentStats, RawHwnd, RenderBackend, ScaleMode,
+    SharedDibBuffer, ViewportPresenter, ViewportRect,
 };
 
 struct CpuRenderState {
@@ -51,6 +51,7 @@ pub struct Win32ViewportPresenter {
     cpu_state: Arc<Mutex<CpuRenderState>>,
     last_surface: Option<FrameSurface>,
     scale_mode: ScaleMode,
+    keyboard_capture_mode: KeyboardCaptureMode,
     remote_resolution: (u32, u32),
     input_callback: Option<InputCallback>,
     dropped_frames: u64,
@@ -108,6 +109,7 @@ impl Win32ViewportPresenter {
             })),
             last_surface: None,
             scale_mode: ScaleMode::Fit,
+            keyboard_capture_mode: KeyboardCaptureMode::RawInput,
             remote_resolution: (0, 0),
             input_callback: None,
             dropped_frames: 0,
@@ -118,6 +120,14 @@ impl Win32ViewportPresenter {
     #[inline]
     pub fn config(&self) -> &GpuDeviceConfig {
         &self.config
+    }
+
+    /// Updates the keyboard capture strategy for the Win32 child viewport HWND.
+    pub fn set_keyboard_capture_mode(&mut self, mode: KeyboardCaptureMode) {
+        self.keyboard_capture_mode = mode;
+        if let Some(host) = &self.host {
+            host.set_keyboard_capture_mode(mode);
+        }
     }
 
     /// Returns the currently active presentation backend.
@@ -449,7 +459,8 @@ impl Win32ViewportPresenter {
             self.input_callback.clone(),
         ) {
             Ok(host) => {
-                let _ = host.set_visible(self.last_visible);
+                host.set_keyboard_capture_mode(self.keyboard_capture_mode);
+        let _ = host.set_visible(self.last_visible);
                 self.host = Some(host);
                 self.sync_host_paint_callback();
             }
@@ -476,7 +487,8 @@ impl Win32ViewportPresenter {
             self.input_callback.clone(),
         ) {
             Ok(host) => {
-                let _ = host.set_visible(self.last_visible);
+                host.set_keyboard_capture_mode(self.keyboard_capture_mode);
+        let _ = host.set_visible(self.last_visible);
                 self.host = Some(host);
                 self.pending_host_recreate = false;
                 if self.active_backend == ActiveRenderBackend::D3d11 && self.shared_device.is_some()
@@ -525,6 +537,7 @@ impl ViewportPresenter for Win32ViewportPresenter {
             self.remote_resolution.1,
             self.input_callback.clone(),
         )?;
+        host.set_keyboard_capture_mode(self.keyboard_capture_mode);
         let _ = host.set_visible(self.last_visible);
         let raw = host.raw_hwnd();
         self.host = Some(host);
