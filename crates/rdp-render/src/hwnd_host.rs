@@ -49,9 +49,9 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
-    use tracing::{debug, info, warn};
+    use tracing::{debug, warn};
     use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateDIBSection,
@@ -66,21 +66,18 @@ mod win_impl {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyWindow, DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-        GetWindowThreadProcessId, HC_ACTION, HCURSOR, HICON, HTCLIENT, ICONINFO, IDC_ARROW,
-        IsChild, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LoadCursorW,
-        MA_ACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassW,
-        RI_KEY_BREAK, RI_KEY_E0, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-        TranslateMessage, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_ERASEBKGND,
-        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-        WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WindowFromPoint, XBUTTON1,
+        CREATESTRUCTW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyWindow, GA_ROOT, GWLP_USERDATA, GetAncestor, GetCursorPos, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR, HICON, HTCLIENT, ICONINFO,
+        IDC_ARROW, IsChild, IsWindow, IsWindowVisible, LoadCursorW, MA_ACTIVATE, PostMessageW,
+        RegisterClassW, RI_KEY_BREAK, RI_KEY_E0, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+        WM_APP, WM_CHAR, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint, XBUTTON1,
     };
     use windows::core::{PCWSTR, w};
 
@@ -88,22 +85,7 @@ mod win_impl {
     const WM_DESTROY_HOST: u32 = WM_APP + 1;
     const WM_REFRESH_CURSOR: u32 = WM_APP + 2;
 
-    const MOD_LWIN: u8 = 1 << 0;
-    const MOD_RWIN: u8 = 1 << 1;
-    const MOD_LCTRL: u8 = 1 << 2;
-    const MOD_RCTRL: u8 = 1 << 3;
-    const MOD_LALT: u8 = 1 << 4;
-    const MOD_RALT: u8 = 1 << 5;
-
-    static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
     static RAWINPUT_HWND: AtomicIsize = AtomicIsize::new(0);
-    static MODIFIER_MASK: AtomicU8 = AtomicU8::new(0);
-    static ACTIVE_INPUT_CB: Mutex<Option<InputCallback>> = Mutex::new(None);
-    static KBD_HOOK_THREAD: OnceLock<()> = OnceLock::new();
-    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-    // Packed `(vkey << 1) | (pressed as u32)` (non-zero when WH_KEYBOARD_LL already emitted
-    // a swallowed key so WM_INPUT does not double-emit it).
-    static LAST_LL_SWALLOW: AtomicU32 = AtomicU32::new(0);
 
     #[inline]
     fn extract_raw_keyboard_event(vkey: u16, make_code: u16, flags: u16) -> Option<(u16, bool, bool)> {
@@ -158,167 +140,6 @@ mod win_impl {
             }];
             unsafe {
                 let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-            }
-        }
-    }
-
-    #[inline]
-    fn extract_ll_scancode(kb: &KBDLLHOOKSTRUCT) -> (u16, bool) {
-        let mut scancode = (kb.scanCode & 0xFF) as u16;
-        let mut extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
-        if scancode == 0 {
-            if kb.vkCode == 0x5B {
-                scancode = 0x5B;
-                extended = true;
-            } else if kb.vkCode == 0x5C {
-                scancode = 0x5C;
-                extended = true;
-            }
-        }
-        (scancode, extended)
-    }
-
-    fn should_swallow_local_shortcut(vk: u32, pressed: bool, modifiers: &mut u8) -> bool {
-        let bit = match vk {
-            0x11 | 0xA2 => Some(MOD_LCTRL),
-            0xA3 => Some(MOD_RCTRL),
-            0x12 | 0xA4 => Some(MOD_LALT),
-            0xA5 => Some(MOD_RALT),
-            0x5B => Some(MOD_LWIN),
-            0x5C => Some(MOD_RWIN),
-            _ => None,
-        };
-        let prev = *modifiers;
-        if let Some(b) = bit {
-            if pressed {
-                *modifiers |= b;
-            } else {
-                *modifiers &= !b;
-            }
-            if vk == 0x5B || vk == 0x5C {
-                return pressed || (prev & b) != 0;
-            }
-            return pressed;
-        }
-        if !pressed {
-            return false;
-        }
-        *modifiers != 0 || vk == 0x2C || (0x70..=0x7B).contains(&vk)
-    }
-
-    unsafe extern "system" fn low_level_keyboard_proc(
-        code: i32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if code != HC_ACTION as i32 {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
-
-        let active_raw = ACTIVE_HWND.load(Ordering::Acquire);
-        if active_raw == 0 {
-            MODIFIER_MASK.store(0, Ordering::Release);
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
-
-        let active = HWND(active_raw as *mut c_void);
-        let is_active_foreground = unsafe {
-            IsWindowVisible(active).as_bool()
-                && GetAncestor(active, GA_ROOT) == GetForegroundWindow()
-        };
-        if !is_active_foreground {
-            MODIFIER_MASK.store(0, Ordering::Release);
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
-
-        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-
-        let mut mods = MODIFIER_MASK.load(Ordering::Acquire);
-        let swallow = should_swallow_local_shortcut(kb.vkCode, pressed, &mut mods);
-        MODIFIER_MASK.store(mods, Ordering::Release);
-
-        // If RawInput is not registered for this HWND, or if we are swallowing this key
-        // (which can suppress SendInput WM_INPUT delivery), forward via hook callback.
-        if RAWINPUT_HWND.load(Ordering::Acquire) != active_raw || swallow {
-            let (scancode, extended) = extract_ll_scancode(kb);
-            if scancode != 0 {
-                if swallow {
-                    let tag = ((kb.vkCode & 0xFFFF) << 1) | u32::from(pressed);
-                    LAST_LL_SWALLOW.store(tag, Ordering::Release);
-                }
-                if let Some(cb) = ACTIVE_INPUT_CB.lock().ok().and_then(|g| g.clone()) {
-                    cb(InputEvent::Key {
-                        scancode,
-                        extended,
-                        pressed,
-                    });
-                }
-            }
-        }
-
-        if swallow {
-            LRESULT(1)
-        } else {
-            unsafe { CallNextHookEx(None, code, wparam, lparam) }
-        }
-    }
-
-    fn ensure_keyboard_hook_installed() {
-        KBD_HOOK_THREAD.get_or_init(|| {
-            if let Err(e) = std::thread::Builder::new()
-                .name("rdp-kbd-hook".to_string())
-                .spawn(|| unsafe {
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-
-                    let hmod = GetModuleHandleW(None).ok().map(HINSTANCE::from);
-                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0) {
-                        Ok(hhook) => {
-                            HOOK_INSTALLED.store(true, Ordering::Release);
-                            info!(
-                                hook = hhook.0 as isize,
-                                tid = GetCurrentThreadId(),
-                                "Installed resident WH_KEYBOARD_LL hook on rdp-kbd-hook thread"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed");
-                            return;
-                        }
-                    }
-
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                })
-            {
-                warn!(error = %e, "Failed to spawn rdp-kbd-hook thread");
-            }
-        });
-    }
-
-    fn activate_keyboard_hook_target(hwnd: HWND, cb: Option<InputCallback>) {
-        ensure_keyboard_hook_installed();
-        register_raw_keyboard(hwnd);
-        if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
-            *guard = cb;
-        }
-        MODIFIER_MASK.store(0, Ordering::Release);
-        ACTIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
-    }
-
-    fn deactivate_keyboard_hook_target(hwnd: HWND) {
-        unregister_raw_keyboard(hwnd);
-        let hwnd_raw = hwnd.0 as isize;
-        if ACTIVE_HWND
-            .compare_exchange(hwnd_raw, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            MODIFIER_MASK.store(0, Ordering::Release);
-            if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
-                *guard = None;
             }
         }
     }
@@ -511,7 +332,7 @@ mod win_impl {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             WM_NCDESTROY => {
-                deactivate_keyboard_hook_target(hwnd);
+                unregister_raw_keyboard(hwnd);
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
                     as *const Mutex<HostState>;
                 if !ptr.is_null() {
@@ -665,19 +486,13 @@ mod win_impl {
                         if let Some((scancode, extended, pressed)) =
                             extract_raw_keyboard_event(kb.VKey, kb.MakeCode, kb.Flags)
                         {
-                            let tag = ((kb.VKey as u32) << 1) | u32::from(pressed);
-                            let already_emitted = LAST_LL_SWALLOW
-                                .compare_exchange(tag, 0, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok();
-                            if !already_emitted {
-                                if let Some(state) = get_state_arc(hwnd) {
-                                    if let Ok(guard) = state.lock() {
-                                        guard.emit(InputEvent::Key {
-                                            scancode,
-                                            extended,
-                                            pressed,
-                                        });
-                                    }
+                            if let Some(state) = get_state_arc(hwnd) {
+                                if let Ok(guard) = state.lock() {
+                                    guard.emit(InputEvent::Key {
+                                        scancode,
+                                        extended,
+                                        pressed,
+                                    });
                                 }
                             }
                         }
@@ -686,9 +501,7 @@ mod win_impl {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-                if RAWINPUT_HWND.load(Ordering::Acquire) != hwnd.0 as isize
-                    && !HOOK_INSTALLED.load(Ordering::Acquire)
-                {
+                if RAWINPUT_HWND.load(Ordering::Acquire) != hwnd.0 as isize {
                     let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
                     let extended = ((lparam.0 >> 24) & 1) != 0;
                     let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -713,17 +526,12 @@ mod win_impl {
                 let focused = msg == WM_SETFOCUS;
                 if focused {
                     if let Some(state) = get_state_arc(hwnd) {
-                        let cb = state
-                            .lock()
-                            .ok()
-                            .and_then(|guard| {
-                                guard.emit(InputEvent::FocusChanged { focused: true });
-                                guard.input_callback.clone()
-                            });
-                        activate_keyboard_hook_target(hwnd, cb);
+                        if let Ok(guard) = state.lock() {
+                            guard.emit(InputEvent::FocusChanged { focused: true });
+                        }
+                        register_raw_keyboard(hwnd);
                     }
                 } else {
-                    MODIFIER_MASK.store(0, Ordering::Release);
                     if let Some(state) = get_state_arc(hwnd) {
                         if let Ok(guard) = state.lock() {
                             guard.emit(InputEvent::FocusChanged { focused: false });
@@ -901,14 +709,9 @@ mod win_impl {
                 }
             }
             if visible {
-                let cb = self
-                    .state
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.input_callback.clone());
-                activate_keyboard_hook_target(hwnd, cb);
+                register_raw_keyboard(hwnd);
             } else {
-                deactivate_keyboard_hook_target(hwnd);
+                unregister_raw_keyboard(hwnd);
             }
             Ok(())
         }
@@ -928,12 +731,7 @@ mod win_impl {
 
         pub fn set_input_callback(&self, callback: Option<InputCallback>) {
             if let Ok(mut guard) = self.state.lock() {
-                guard.input_callback = callback.clone();
-            }
-            if ACTIVE_HWND.load(Ordering::Acquire) == self.hwnd_raw {
-                if let Ok(mut guard) = ACTIVE_INPUT_CB.lock() {
-                    *guard = callback;
-                }
+                guard.input_callback = callback;
             }
         }
 
@@ -1037,7 +835,7 @@ mod win_impl {
                         );
                     }
                 } else {
-                    deactivate_keyboard_hook_target(hwnd);
+                    unregister_raw_keyboard(hwnd);
                     if let Err(e) = DestroyWindow(hwnd) {
                         warn!(error = %e, "DestroyWindow failed while dropping HwndHost");
                     }
@@ -1058,7 +856,9 @@ mod win_impl {
                 INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
                 SendInput, VIRTUAL_KEY,
             };
-            use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, WS_OVERLAPPEDWINDOW};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, SetForegroundWindow, TranslateMessage, WS_OVERLAPPEDWINDOW,
+            };
 
             let hmodule = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
             let parent = unsafe {
@@ -1182,38 +982,6 @@ mod win_impl {
                 extract_raw_keyboard_event(b'A' as u16, 0x1E, 0),
                 Some((0x1E, false, true))
             );
-        }
-
-        #[test]
-        fn should_swallow_local_shortcut_handles_win_and_modifiers() {
-            let mut mods = 0u8;
-            assert!(should_swallow_local_shortcut(0x5B, true, &mut mods));
-            assert!(should_swallow_local_shortcut(0x5B, false, &mut mods));
-            assert_eq!(mods, 0);
-
-            assert!(should_swallow_local_shortcut(0xA4, true, &mut mods)); // LALT down
-            assert!(should_swallow_local_shortcut(0x09, true, &mut mods)); // Tab down
-            assert!(!should_swallow_local_shortcut(0x09, false, &mut mods)); // Tab up
-            assert!(!should_swallow_local_shortcut(0xA4, false, &mut mods)); // LALT up
-            assert_eq!(mods, 0);
-
-            assert!(!should_swallow_local_shortcut(b'A' as u32, true, &mut mods));
-        }
-
-        #[test]
-        fn extract_ll_scancode_handles_win_key_fallback_and_extended_flag() {
-            let mut kb = KBDLLHOOKSTRUCT::default();
-            kb.vkCode = 0x5B;
-            kb.scanCode = 0;
-            assert_eq!(extract_ll_scancode(&kb), (0x5B, true));
-
-            kb.vkCode = 0x5C;
-            kb.scanCode = 0;
-            assert_eq!(extract_ll_scancode(&kb), (0x5C, true));
-
-            kb.vkCode = b'A' as u32;
-            kb.scanCode = 0x1E;
-            assert_eq!(extract_ll_scancode(&kb), (0x1E, false));
         }
     }
 }
